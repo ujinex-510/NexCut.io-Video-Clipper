@@ -1,0 +1,39 @@
+{
+  "name": "NexCut.io — Reel Cutter & Caption Studio",
+  "short_name": "NexCut.io",
+  "description": "Cut long videos into viral 9:16 vertical reels with animated captions on Android & Windows.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#050509",
+  "theme_color": "#050509",
+  "categories": ["video", "productivity", "multimedia", "social"],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Open Reel Studio",
+      "short_name": "Studio",
+      "description": "Launch the NexCut.io editing studio",
+      "url": "/?mode=studio"
+    },
+    {
+      "name": "Import Video Link",
+      "short_name": "Paste Link",
+      "description": "Paste a YouTube or video URL to cut reels",
+      "url": "/?mode=link"
+    }
+  ]
+}

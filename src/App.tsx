@@ -1,0 +1,441 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  CaptionSettings,
+  PlatformInfo,
+  ReelClip,
+  ThemePaletteId,
+  VideoSource,
+  VisualSettings,
+} from './types';
+import {
+  DEFAULT_CAPTION_SETTINGS,
+  DEFAULT_VISUAL_SETTINGS,
+  DEMO_PROJECTS,
+} from './data/presets';
+import {
+  autoSliceClips,
+  extractWaveformFromFile,
+  generateSyntheticWaveform,
+} from './utils/audioAnalyzer';
+import { fetchYouTubeMeta, parseVideoUrl } from './utils/urlParser';
+import { APP_CONFIG } from './config';
+import { AuroraBackground } from './components/AuroraBackground';
+import { LandingHero } from './components/LandingHero';
+import { Studio } from './components/Studio';
+import { ExportModal } from './components/ExportModal';
+import { InstallModal } from './components/InstallModal';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+function detectPlatform(): PlatformInfo {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isAndroid = /Android/i.test(ua);
+  const isWindows = /Windows/i.test(ua);
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isMobile = isAndroid || isIOS || (typeof window !== 'undefined' && window.innerWidth < 768);
+  const isStandalone =
+    typeof window !== 'undefined' &&
+    (window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true);
+  return { isAndroid, isWindows, isIOS, isMobile, isStandalone };
+}
+
+export function App() {
+  const [theme, setTheme] = useState<ThemePaletteId>(() => {
+    const saved = localStorage.getItem('nexcut-theme') as ThemePaletteId | null;
+    return saved ?? 'aurora';
+  });
+  const [view, setView] = useState<'landing' | 'studio'>('landing');
+  const [source, setSource] = useState<VideoSource | null>(null);
+  const [clips, setClips] = useState<ReelClip[]>([]);
+  const [activeClipId, setActiveClipId] = useState<string>('');
+  const [captions, setCaptions] = useState<CaptionSettings>(DEFAULT_CAPTION_SETTINGS);
+  const [visual, setVisual] = useState<VisualSettings>(DEFAULT_VISUAL_SETTINGS);
+
+  const [isImporting, setIsImporting] = useState(false);
+  const [importStatus, setImportStatus] = useState('');
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportAutoStart, setExportAutoStart] = useState(false);
+  const [installOpen, setInstallOpen] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [platform, setPlatform] = useState<PlatformInfo>(() => detectPlatform());
+  const installPromptRef = useRef<BeforeInstallPromptEvent | null>(null);
+  const [canInstallPrompt, setCanInstallPrompt] = useState(false);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('nexcut-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const handleResize = () => setPlatform(detectPlatform());
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      installPromptRef.current = e as BeforeInstallPromptEvent;
+      setCanInstallPrompt(true);
+    };
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+    };
+  }, []);
+
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2800);
+  };
+
+  const handleTriggerInstall = async () => {
+    const prompt = installPromptRef.current;
+    if (!prompt) return false;
+    await prompt.prompt();
+    const choice = await prompt.userChoice;
+    if (choice.outcome === 'accepted') {
+      setCanInstallPrompt(false);
+      installPromptRef.current = null;
+      showToast('NexCut.io installed!');
+      return true;
+    }
+    return false;
+  };
+
+  // Clean up previous local blob URL to prevent memory leaks on Android
+  const replaceSource = (next: VideoSource) => {
+    setSource((prev) => {
+      if (prev?.kind === 'file' && prev.objectUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return next;
+    });
+  };
+
+  // Sync real video duration discovered by YouTube player so clips never overshoot short videos
+  const handleDurationDetected = (realDuration: number) => {
+    if (!Number.isFinite(realDuration) || realDuration < 4) return;
+    setSource((prev) => {
+      if (!prev || Math.abs(prev.duration - realDuration) < 2) return prev;
+      return { ...prev, duration: Math.round(realDuration) };
+    });
+    setClips((prevClips) => {
+      const clamped = prevClips
+        .filter((c) => c.start < realDuration - 2)
+        .map((c) => ({
+          ...c,
+          end: Math.min(Number(realDuration.toFixed(1)), c.end),
+        }));
+      return clamped.length > 0 ? clamped : prevClips;
+    });
+  };
+
+  const tryCompanionDownload = async (url: string): Promise<File | null> => {
+    try {
+      const hc = new AbortController();
+      const ht = window.setTimeout(() => hc.abort(), 500);
+      const hRes = await fetch(`${APP_CONFIG.companionServerUrl}/health`, { signal: hc.signal });
+      window.clearTimeout(ht);
+      if (!hRes.ok) return null;
+      setImportStatus('Companion server detected! Downloading video locally...');
+      const dlRes = await fetch(
+        `${APP_CONFIG.companionServerUrl}/download?url=${encodeURIComponent(url)}`
+      );
+      if (!dlRes.ok) return null;
+      const blob = await dlRes.blob();
+      return new File([blob], 'nexcut-linked-video.mp4', { type: 'video/mp4' });
+    } catch {
+      return null;
+    }
+  };
+
+  const handleOpenDemo = (demoId: string) => {
+    const preset = DEMO_PROJECTS.find((d) => d.id === demoId) ?? DEMO_PROJECTS[0];
+    replaceSource(preset.source);
+    setClips(preset.clips);
+    setActiveClipId(preset.clips[0].id);
+    setView('studio');
+    showToast(`Loaded "${preset.label}" demo reel!`);
+  };
+
+  const probeVideoMetadata = (url: string): Promise<{ duration: number; width: number; height: number }> => {
+    return new Promise((resolve) => {
+      const vid = document.createElement('video');
+      vid.preload = 'metadata';
+      vid.muted = true;
+      vid.crossOrigin = 'anonymous';
+      const timer = window.setTimeout(() => {
+        resolve({ duration: 45, width: 1920, height: 1080 });
+      }, 4000);
+      vid.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        resolve({
+          duration: Number.isFinite(vid.duration) && vid.duration > 1 ? vid.duration : 45,
+          width: vid.videoWidth || 1920,
+          height: vid.videoHeight || 1080,
+        });
+      };
+      vid.onerror = () => {
+        window.clearTimeout(timer);
+        resolve({ duration: 45, width: 1920, height: 1080 });
+      };
+      vid.src = url;
+    });
+  };
+
+  const handleImportFile = async (file: File) => {
+    setIsImporting(true);
+    setImportStatus('Reading video dimensions & duration...');
+    try {
+      const objectUrl = URL.createObjectURL(file);
+      const meta = await probeVideoMetadata(objectUrl);
+
+      setImportStatus('Analyzing audio waveform for viral energy spikes...');
+      const { waveform, hasRealAudio } = await extractWaveformFromFile(file, 160);
+
+      const cleanTitle = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+      const newSource: VideoSource = {
+        id: `file-${Date.now()}`,
+        kind: 'file',
+        title: cleanTitle || 'Uploaded Video',
+        duration: meta.duration,
+        width: meta.width,
+        height: meta.height,
+        objectUrl,
+        sourceFile: file,
+        platform: 'Local File',
+        waveform,
+        hasRealAudio,
+      };
+
+      const sliced = autoSliceClips(meta.duration, waveform, 25, newSource.title);
+      replaceSource(newSource);
+      setClips(sliced);
+      setActiveClipId(sliced[0].id);
+      setView('studio');
+      showToast(`Sliced ${sliced.length} reel cuts from "${cleanTitle}"!`);
+    } catch {
+      showToast('Could not open that video file. Try MP4 or WebM.');
+    } finally {
+      setIsImporting(false);
+      setImportStatus('');
+    }
+  };
+
+  const handleImportUrl = async (rawUrl: string) => {
+    const parsed = parseVideoUrl(rawUrl);
+    if (!parsed.valid) return;
+
+    setIsImporting(true);
+    try {
+      // If the optional local companion server (npm run server) is running, fetch real MP4 automatically
+      if (parsed.kind === 'youtube' || (!parsed.isDirectMedia && parsed.valid)) {
+        const localFile = await tryCompanionDownload(parsed.normalizedUrl);
+        if (localFile) {
+          await handleImportFile(localFile);
+          return;
+        }
+      }
+
+      if (parsed.kind === 'youtube' && parsed.youtubeId) {
+        setImportStatus('Fetching YouTube video details...');
+        const meta = await fetchYouTubeMeta(parsed.normalizedUrl);
+        const waveform = generateSyntheticWaveform(parsed.youtubeId.charCodeAt(0) * 19, 160);
+        const estDuration = 95;
+        const newSource: VideoSource = {
+          id: `yt-${Date.now()}`,
+          kind: 'youtube',
+          title: meta.title || `YouTube Video (${parsed.youtubeId})`,
+          author: meta.author,
+          duration: estDuration,
+          width: 1920,
+          height: 1080,
+          remoteUrl: parsed.normalizedUrl,
+          youtubeId: parsed.youtubeId,
+          thumbnailUrl: meta.thumbnailUrl || parsed.thumbnailUrl,
+          platform: parsed.platform,
+          demoVariant: 'podcast',
+          waveform,
+          hasRealAudio: true,
+          corsRestricted: true,
+        };
+        const sliced = autoSliceClips(estDuration, waveform, 25, newSource.title);
+        replaceSource(newSource);
+        setClips(sliced);
+        setActiveClipId(sliced[0].id);
+        setView('studio');
+        showToast(`Loaded ${parsed.platform} with real video & audio!`);
+      } else if (parsed.isDirectMedia) {
+        setImportStatus('Connecting to direct video stream...');
+        const meta = await probeVideoMetadata(parsed.normalizedUrl);
+        const waveform = generateSyntheticWaveform(parsed.normalizedUrl.length * 13, 160);
+        const title = parsed.normalizedUrl.split('/').pop()?.split('?')[0] || 'Direct Video';
+        const newSource: VideoSource = {
+          id: `url-${Date.now()}`,
+          kind: 'url',
+          title,
+          duration: meta.duration,
+          width: meta.width,
+          height: meta.height,
+          objectUrl: parsed.normalizedUrl,
+          remoteUrl: parsed.normalizedUrl,
+          platform: parsed.platform,
+          waveform,
+          hasRealAudio: true,
+        };
+        const sliced = autoSliceClips(meta.duration, waveform, 25, title);
+        replaceSource(newSource);
+        setClips(sliced);
+        setActiveClipId(sliced[0].id);
+        setView('studio');
+        showToast('Direct video link loaded into studio!');
+      } else {
+        setImportStatus(`Preparing ${parsed.platform} workspace...`);
+        const waveform = generateSyntheticWaveform(parsed.normalizedUrl.length * 37, 160);
+        const newSource: VideoSource = {
+          id: `ext-${Date.now()}`,
+          kind: 'demo',
+          title: `${parsed.platform} Reel Project`,
+          duration: 60,
+          width: 1920,
+          height: 1080,
+          remoteUrl: parsed.normalizedUrl,
+          platform: parsed.platform,
+          demoVariant: 'tech',
+          waveform,
+          hasRealAudio: false,
+          corsRestricted: true,
+        };
+        const sliced = autoSliceClips(60, waveform, 20, newSource.title);
+        replaceSource(newSource);
+        setClips(sliced);
+        setActiveClipId(sliced[0].id);
+        setView('studio');
+        showToast(`Created ${parsed.platform} reel cuts! Upload the MP4 anytime to swap footage.`);
+      }
+    } finally {
+      setIsImporting(false);
+      setImportStatus('');
+    }
+  };
+
+  // Swap a local MP4 onto an existing YouTube/link project while KEEPING all cuts & captions!
+  const handleSwapLocalFile = async (file: File) => {
+    const objectUrl = URL.createObjectURL(file);
+    const meta = await probeVideoMetadata(objectUrl);
+    const { waveform, hasRealAudio } = await extractWaveformFromFile(file, 160);
+    setSource((prev) => {
+      if (prev?.kind === 'file' && prev.objectUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return {
+        id: `file-${Date.now()}`,
+        kind: 'file',
+        title: prev?.title || file.name.replace(/\.[^.]+$/, ''),
+        duration: meta.duration,
+        width: meta.width,
+        height: meta.height,
+        objectUrl,
+        sourceFile: file,
+        platform: 'Local MP4',
+        waveform,
+        hasRealAudio,
+        corsRestricted: false,
+      };
+    });
+    handleDurationDetected(meta.duration);
+    showToast('Local video attached! Click Render for full HD burned-in export.');
+  };
+
+  const handleRenderClipNow = (clipId: string) => {
+    setActiveClipId(clipId);
+    setExportAutoStart(true);
+    setExportOpen(true);
+  };
+
+  const activeClip = clips.find((c) => c.id === activeClipId) ?? clips[0];
+
+  return (
+    <div className="relative min-h-screen w-full text-white">
+      <AuroraBackground subtle={view === 'studio'} />
+
+      {view === 'landing' || !source || !activeClip ? (
+        <LandingHero
+          theme={theme}
+          onThemeChange={setTheme}
+          onImportFile={handleImportFile}
+          onImportUrl={handleImportUrl}
+          onOpenDemo={handleOpenDemo}
+          onOpenInstall={() => setInstallOpen(true)}
+          isImporting={isImporting}
+          importStatus={importStatus}
+          platform={platform}
+        />
+      ) : (
+        <Studio
+          source={source}
+          clips={clips}
+          activeClipId={activeClip.id}
+          onSelectClip={setActiveClipId}
+          onUpdateClips={setClips}
+          captions={captions}
+          onUpdateCaptions={setCaptions}
+          visual={visual}
+          onUpdateVisual={setVisual}
+          theme={theme}
+          onThemeChange={setTheme}
+          onBackHome={() => setView('landing')}
+          onOpenExport={() => {
+            setExportAutoStart(false);
+            setExportOpen(true);
+          }}
+          onRenderClipNow={handleRenderClipNow}
+          onOpenInstall={() => setInstallOpen(true)}
+          onDurationDetected={handleDurationDetected}
+          platform={platform}
+          toast={showToast}
+        />
+      )}
+
+      {source && activeClip && (
+        <ExportModal
+          open={exportOpen}
+          onClose={() => {
+            setExportOpen(false);
+            setExportAutoStart(false);
+          }}
+          source={source}
+          activeClip={activeClip}
+          allClips={clips}
+          captions={captions}
+          visual={visual}
+          autoStart={exportAutoStart}
+          onSwapLocalFile={handleSwapLocalFile}
+        />
+      )}
+
+      <InstallModal
+        open={installOpen}
+        onClose={() => setInstallOpen(false)}
+        platform={platform}
+        canInstallPrompt={canInstallPrompt}
+        onTriggerInstall={handleTriggerInstall}
+      />
+
+      {/* Sleek Toast Notification */}
+      {toastMsg && (
+        <div className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-[60] pointer-events-none">
+          <div className="nx-glass-strong rounded-full px-5 py-2.5 text-xs sm:text-sm font-semibold text-white shadow-[0_12px_40px_rgba(0,0,0,0.75)] border border-cyan-400/35 whitespace-nowrap">
+            {toastMsg}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;
