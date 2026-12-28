@@ -77,19 +77,27 @@ export async function analyzeLinkWithServer(
   serverUrl: string,
   videoUrl: string,
   clipDuration = 25,
-  groqApiKey?: string
+  groqApiKey?: string,
+  timeoutMs = 22_000
 ): Promise<AnalyzeLinkResponse> {
   const base = serverUrl.replace(/\/+$/, '');
-  const res = await fetch(`${base}/analyze`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url: videoUrl, clipDuration, groqApiKey }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err?.error || `Server analysis failed (${res.status})`);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${base}/analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: videoUrl, clipDuration, groqApiKey }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err?.error || `Server analysis failed (${res.status})`);
+    }
+    return (await res.json()) as AnalyzeLinkResponse;
+  } finally {
+    window.clearTimeout(timer);
   }
-  return (await res.json()) as AnalyzeLinkResponse;
 }
 
 export function buildServerClipStreamUrl(

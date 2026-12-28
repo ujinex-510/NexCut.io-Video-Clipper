@@ -32,13 +32,38 @@ let cachedHealth = {
   serverWhisper: Boolean(process.env.GROQ_API_KEY),
 };
 
+// Optional cookies file decoded from YTDLP_COOKIES_B64 env var to bypass YouTube datacenter bot checks
+const COOKIES_PATH = path.join(TMP_DIR, 'cookies.txt');
+if (process.env.YTDLP_COOKIES_B64) {
+  try {
+    fs.writeFileSync(COOKIES_PATH, Buffer.from(process.env.YTDLP_COOKIES_B64, 'base64'));
+  } catch {
+    // ignore invalid cookies env
+  }
+}
+
+function getCommonYtDlpArgs() {
+  const args = [
+    '--no-playlist',
+    '--no-check-certificates',
+    '--geo-bypass',
+    '--extractor-args', 'youtube:player_client=android,ios,web_safari',
+    '--user-agent', 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+  ];
+  if (fs.existsSync(COOKIES_PATH)) {
+    args.push('--cookies', COOKIES_PATH);
+  }
+  return args;
+}
+
 async function runYtDlp(args, timeoutMs = 120_000) {
+  const finalArgs = [...getCommonYtDlpArgs(), ...args];
   const [cmd, ...prefix] = cachedHealth.ytdlpCmd;
-  const res = await runCmd(cmd, [...prefix, ...args], timeoutMs);
+  const res = await runCmd(cmd, [...prefix, ...finalArgs], timeoutMs);
   if (res.code === 0) return res;
   // Fallback to python3 -m yt_dlp if binary wrapper fails
   if (cmd !== 'python3') {
-    return await runCmd('python3', ['-m', 'yt_dlp', ...args], timeoutMs);
+    return await runCmd('python3', ['-m', 'yt_dlp', ...finalArgs], timeoutMs);
   }
   return res;
 }
@@ -489,11 +514,14 @@ const server = http.createServer(async (req, res) => {
       const groqApiKey = String(body.groqApiKey || process.env.GROQ_API_KEY || '').trim();
 
       const infoRes = await runYtDlp(
-        ['--dump-single-json', '--no-download', '--no-playlist', targetUrl],
-        45_000
+        ['--dump-single-json', '--no-download', targetUrl],
+        25_000
       );
       if (infoRes.code !== 0) {
-        sendJson(res, 500, { error: 'Could not read video info. Check link or yt-dlp version.' });
+        sendJson(res, 500, {
+          error: 'Could not read video info from YouTube on cloud IP.',
+          details: infoRes.stderr.slice(-300),
+        });
         return;
       }
 

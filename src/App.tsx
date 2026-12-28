@@ -284,10 +284,10 @@ export function App() {
     try {
       // 1) Preferred low-data path: Connected Cloud/Local Link Engine (/analyze + /clip + /render)
       const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
-      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 6000);
+      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 4000);
       if (liveHealth?.ok && !parsed.isDirectMedia) {
         setServerHealth(liveHealth);
-        setImportStatus('AI analyzing link & fetching synced captions (zero big download)...');
+        setImportStatus('Analyzing link & fetching real synced captions...');
         let groqKey = '';
         try {
           const rawCfg = localStorage.getItem('nexcut-transcriber-cfg-v1');
@@ -301,49 +301,58 @@ export function App() {
           // ignore
         }
 
-        const analyzed = await analyzeLinkWithServer(
-          liveHealth.url,
-          parsed.normalizedUrl,
-          25,
-          groqKey || undefined
-        );
-        const firstClip = analyzed.clips[0];
-        const waveform = generateSyntheticWaveform(analyzed.title.length * 17, 160);
-        const clipStreamUrl = firstClip
-          ? buildServerClipStreamUrl(liveHealth.url, parsed.normalizedUrl, firstClip, visual)
-          : undefined;
+        try {
+          const analyzed = await analyzeLinkWithServer(
+            liveHealth.url,
+            parsed.normalizedUrl,
+            25,
+            groqKey || undefined,
+            22_000
+          );
+          const firstClip = analyzed.clips[0];
+          const waveform = generateSyntheticWaveform(analyzed.title.length * 17, 160);
+          const clipStreamUrl = firstClip
+            ? buildServerClipStreamUrl(liveHealth.url, parsed.normalizedUrl, firstClip, visual)
+            : undefined;
 
-        const newSource: VideoSource = {
-          id: `srv-${Date.now()}`,
-          kind: 'url',
-          title: analyzed.title,
-          author: analyzed.author,
-          duration: analyzed.duration,
-          width: analyzed.width,
-          height: analyzed.height,
-          objectUrl: clipStreamUrl,
-          remoteUrl: parsed.normalizedUrl,
-          serverPoweredUrl: liveHealth.url,
-          captionSource: analyzed.captionSource,
-          thumbnailUrl: analyzed.thumbnailUrl || parsed.thumbnailUrl,
-          platform: `${parsed.platform} · Cloud`,
-          waveform,
-          hasRealAudio: true,
-          corsRestricted: false,
-        };
+          const newSource: VideoSource = {
+            id: `srv-${Date.now()}`,
+            kind: 'url',
+            title: analyzed.title,
+            author: analyzed.author,
+            duration: analyzed.duration,
+            width: analyzed.width,
+            height: analyzed.height,
+            objectUrl: clipStreamUrl,
+            remoteUrl: parsed.normalizedUrl,
+            serverPoweredUrl: liveHealth.url,
+            captionSource: analyzed.captionSource,
+            thumbnailUrl: analyzed.thumbnailUrl || parsed.thumbnailUrl,
+            platform: `${parsed.platform} · Cloud`,
+            waveform,
+            hasRealAudio: true,
+            corsRestricted: false,
+          };
 
-        replaceSource(newSource);
-        setClips(analyzed.clips);
-        setActiveClipId(firstClip.id);
-        setView('studio');
-        showToast(
-          analyzed.captionSource === 'youtube-subs'
-            ? `Synced ${analyzed.wordCount} real captions from video!`
-            : analyzed.captionSource === 'groq-whisper'
-            ? `AI Whisper synced ${analyzed.wordCount} spoken words!`
-            : `Cut ${analyzed.clips.length} clips! Ready to transcribe & render.`
-        );
-        return;
+          replaceSource(newSource);
+          setClips(analyzed.clips);
+          setActiveClipId(firstClip.id);
+          setView('studio');
+          showToast(
+            analyzed.captionSource === 'youtube-subs'
+              ? `Synced ${analyzed.wordCount} real captions from video!`
+              : analyzed.captionSource === 'groq-whisper'
+              ? `AI Whisper synced ${analyzed.wordCount} spoken words!`
+              : `Cut ${analyzed.clips.length} clips! Ready to transcribe & render.`
+          );
+          return;
+        } catch (srvErr) {
+          // Never leave the user stuck on "Analyzing" — immediately fall back to live embed!
+          const msg = srvErr instanceof Error ? srvErr.message : 'Cloud link engine busy';
+          console.warn('Link Engine /analyze fallback:', msg);
+          setImportStatus('Opening live player fallback...');
+          showToast('Cloud engine rate-limited by YouTube — opening live player!');
+        }
       }
 
       // Legacy direct local download fallback
@@ -431,6 +440,8 @@ export function App() {
         setView('studio');
         showToast(`Created ${parsed.platform} reel cuts! Upload the MP4 anytime to swap footage.`);
       }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not load that video link.');
     } finally {
       setIsImporting(false);
       setImportStatus('');
