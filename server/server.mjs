@@ -53,7 +53,100 @@ function getCommonYtDlpArgs() {
   if (fs.existsSync(COOKIES_PATH)) {
     args.push('--cookies', COOKIES_PATH);
   }
+  // Rotating residential proxy support for scaling (e.g. Webshare / PacketStream / IPRoyal)
+  if (process.env.YTDLP_PROXY) {
+    args.push('--proxy', process.env.YTDLP_PROXY);
+  }
   return args;
+}
+
+// In-memory async OpusClip-style job queue (ready for Redis/BullMQ swap at scale)
+const jobsMap = new Map();
+function createJob(url) {
+  const id = `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const job = {
+    id,
+    url,
+    status: 'queued',
+    stage: 'Queued',
+    progress: 5,
+    createdAt: new Date().toISOString(),
+    result: null,
+    error: null,
+  };
+  jobsMap.set(id, job);
+  // Keep latest 50 jobs in memory
+  if (jobsMap.size > 50) {
+    const firstKey = jobsMap.keys().next().value;
+    if (firstKey) jobsMap.delete(firstKey);
+  }
+  return job;
+}
+
+async function curateClipsWithGroqLLM(allWords, title, duration, groqKey, maxClips = 5) {
+  if (!groqKey || !Array.isArray(allWords) || allWords.length < 18) return null;
+  try {
+    const lines = [];
+    let buf = [];
+    for (const w of allWords) {
+      buf.push(w);
+      if (buf.length >= 14 || /[.!?]$/.test(w.text)) {
+        lines.push(`[${buf[0].start.toFixed(1)}s-${buf[buf.length - 1].end.toFixed(1)}s] ${buf.map((x) => x.text).join(' ')}`);
+        buf = [];
+      }
+    }
+    if (buf.length > 0) {
+      lines.push(`[${buf[0].start.toFixed(1)}s-${buf[buf.length - 1].end.toFixed(1)}s] ${buf.map((x) => x.text).join(' ')}`);
+    }
+    const transcript = lines.join('\n').slice(0, 12000);
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${groqKey}`,
+      },
+      body: JSON.stringify({
+        model: 'llama-3.3-70b-versatile',
+        temperature: 0.35,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content: `You are OpusClip's AI viral editor. Pick up to ${maxClips} complete standalone viral shorts (15-60s, within 0..${Math.floor(duration)}s). Return ONLY JSON: {"clips":[{"start":number,"end":number,"title":"max 5 words","hookText":"UPPERCASE HOOK","viralScore":75..99,"hookScore":75..99,"pacingScore":75..99,"reason":"1 sentence","description":"1-2 sentences","hashtags":["#reels","#shorts","#tag3","#nexcutio"]}]}`,
+          },
+          { role: 'user', content: `Title: ${title}\n\nTranscript:\n${transcript}` },
+        ],
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const parsed = JSON.parse(json?.choices?.[0]?.message?.content || '{}');
+    if (!Array.isArray(parsed.clips) || parsed.clips.length === 0) return null;
+    return parsed.clips.map((c, idx) => {
+      const start = Math.max(0, Number(c.start) || 0);
+      const end = Math.min(duration, Math.max(start + 8, Number(c.end) || start + 25));
+      const segWords = allWords.filter((w) => w.end > start && w.start < end);
+      return {
+        id: `ai-clip-${Date.now()}-${idx}`,
+        title: String(c.title || `AI Viral Cut #${idx + 1}`).slice(0, 42),
+        hookText: String(c.hookText || 'WATCH UNTIL THE END').toUpperCase().slice(0, 48),
+        start: Number(start.toFixed(1)),
+        end: Number(end.toFixed(1)),
+        viralScore: Math.min(99, Math.max(70, Math.round(Number(c.viralScore) || 90))),
+        hookScore: Math.min(99, Math.max(70, Math.round(Number(c.hookScore) || 88))),
+        pacingScore: Math.min(99, Math.max(70, Math.round(Number(c.pacingScore) || 87))),
+        tags: ['AI Pick', 'Synced Captions'],
+        reason: String(c.reason || 'Complete viral moment selected by AI Curator.'),
+        words: segWords,
+        selectedForExport: idx < 3,
+        description: String(c.description || `${title} — Highlight #${idx + 1}`),
+        hashtags: Array.isArray(c.hashtags) ? c.hashtags.slice(0, 6) : ['#reels', '#shorts', '#nexcutio'],
+      };
+    });
+  } catch {
+    return null;
+  }
 }
 
 async function runYtDlp(args, timeoutMs = 120_000) {
@@ -493,11 +586,95 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: cachedHealth.ytdlp && cachedHealth.ffmpeg,
         service: 'nexcut-link-engine',
+        version: '2.0.0',
         ytdlp: cachedHealth.ytdlp,
         ytdlpVersion: cachedHealth.ytdlpVersion,
         ffmpeg: cachedHealth.ffmpeg,
         serverWhisper: Boolean(process.env.GROQ_API_KEY),
+        aiCurator: Boolean(process.env.GROQ_API_KEY),
+        proxyEnabled: Boolean(process.env.YTDLP_PROXY),
+        activeJobs: jobsMap.size,
       });
+      return;
+    }
+
+    // Async OpusClip-style Job Queue endpoints
+    if (reqUrl.pathname === '/jobs' && req.method === 'GET') {
+      sendJson(res, 200, { jobs: [...jobsMap.values()].reverse() });
+      return;
+    }
+    if (reqUrl.pathname.startsWith('/jobs/') && req.method === 'GET') {
+      const id = reqUrl.pathname.replace('/jobs/', '').trim();
+      const job = jobsMap.get(id);
+      if (!job) {
+        sendJson(res, 404, { error: 'Job not found' });
+        return;
+      }
+      sendJson(res, 200, job);
+      return;
+    }
+    if (reqUrl.pathname === '/jobs' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const targetUrl = String(body.url || '').trim();
+      if (!targetUrl) {
+        sendJson(res, 400, { error: 'Missing url' });
+        return;
+      }
+      const job = createJob(targetUrl);
+      sendJson(res, 202, job);
+      // Run asynchronously without blocking HTTP response
+      void (async () => {
+        try {
+          job.status = 'fetching';
+          job.stage = 'Reading video & audio';
+          job.progress = 20;
+          const groqKey = String(body.groqApiKey || process.env.GROQ_API_KEY || '').trim();
+          const clipDuration = Math.max(12, Math.min(90, Number(body.clipDuration) || 25));
+          const ytId = extractYouTubeId(targetUrl);
+          const fast = ytId ? await fetchYouTubeFast(ytId) : null;
+          const title = fast?.title || 'Linked Video';
+          const duration = fast?.duration || 60;
+          let words = fast?.words || [];
+          let captionSource = fast?.captionSource || 'none';
+
+          job.status = 'transcribing';
+          job.stage = 'Syncing captions';
+          job.progress = 55;
+          if (words.length === 0 && groqKey) {
+            const w = await transcribeViaGroqAudio(targetUrl, groqKey, duration);
+            if (w.length > 0) {
+              words = w;
+              captionSource = 'groq-whisper';
+            }
+          }
+
+          job.status = 'curating';
+          job.stage = 'AI picking viral hooks';
+          job.progress = 82;
+          const aiClips = await curateClipsWithGroqLLM(words, title, duration, groqKey);
+          const clips = aiClips || buildSmartClips(duration, words, clipDuration, title);
+
+          job.status = 'completed';
+          job.stage = 'Ready';
+          job.progress = 100;
+          job.result = {
+            title,
+            author: fast?.author || '',
+            duration,
+            width: fast?.width || 1920,
+            height: fast?.height || 1080,
+            thumbnailUrl: fast?.thumbnailUrl || '',
+            captionSource,
+            aiCurated: Boolean(aiClips),
+            wordCount: words.length,
+            clips,
+          };
+        } catch (err) {
+          job.status = 'failed';
+          job.stage = 'Failed';
+          job.error = err instanceof Error ? err.message : 'Job processing failed';
+        }
+      })();
       return;
     }
 
@@ -807,7 +984,8 @@ async function fetchYouTubeFast(videoId) {
         }
       }
 
-      const clips = buildSmartClips(duration, words, clipDuration, title);
+      const aiClips = await curateClipsWithGroqLLM(words, title, duration, groqApiKey);
+      const clips = aiClips || buildSmartClips(duration, words, clipDuration, title);
       sendJson(res, 200, {
         title,
         author,
@@ -816,6 +994,7 @@ async function fetchYouTubeFast(videoId) {
         height,
         thumbnailUrl,
         captionSource,
+        aiCurated: Boolean(aiClips),
         wordCount: words.length,
         clips,
       });

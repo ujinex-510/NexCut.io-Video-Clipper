@@ -18,7 +18,7 @@ import {
   generateSyntheticWaveform,
 } from './utils/audioAnalyzer';
 import { fetchYouTubeMeta, parseVideoUrl } from './utils/urlParser';
-import { APP_CONFIG } from './config';
+import { APP_CONFIG, PlanTier } from './config';
 import {
   ServerHealth,
   analyzeLinkWithServer,
@@ -27,12 +27,27 @@ import {
   getSavedServerUrl,
 } from './utils/serverApi';
 import { transcribeClipWithWhisper } from './utils/transcriber';
+import { curateViralClipsWithAI } from './utils/aiCurator';
+import {
+  SavedProject,
+  UserAccount,
+  deductCredits,
+  deleteProjectFromGallery,
+  loadAccount,
+  loadGallery,
+  saveAccount,
+  saveProjectToGallery,
+} from './utils/credits';
 import { AuroraBackground } from './components/AuroraBackground';
 import { LandingHero } from './components/LandingHero';
 import { Studio } from './components/Studio';
 import { ExportModal } from './components/ExportModal';
 import { InstallModal } from './components/InstallModal';
 import { ServerModal } from './components/ServerModal';
+import { ProcessingOverlay } from './components/ProcessingOverlay';
+import { GalleryView } from './components/GalleryView';
+import { PricingModal } from './components/PricingModal';
+import { AuthModal } from './components/AuthModal';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -66,10 +81,16 @@ export function App() {
 
   const [isImporting, setIsImporting] = useState(false);
   const [importStatus, setImportStatus] = useState('');
+  const [processStage, setProcessStage] = useState(0);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportAutoStart, setExportAutoStart] = useState(false);
   const [installOpen, setInstallOpen] = useState(false);
   const [serverOpen, setServerOpen] = useState(false);
+  const [galleryOpen, setGalleryOpen] = useState(false);
+  const [pricingOpen, setPricingOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [account, setAccount] = useState<UserAccount>(() => loadAccount());
+  const [gallery, setGallery] = useState<SavedProject[]>(() => loadGallery());
   const [serverHealth, setServerHealth] = useState<ServerHealth | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [platform, setPlatform] = useState<PlatformInfo>(() => detectPlatform());
@@ -119,6 +140,74 @@ export function App() {
       return true;
     }
     return false;
+  };
+
+  const persistProjectToGallery = (src: VideoSource, projectClips: ReelClip[]) => {
+    if (src.kind === 'demo' || projectClips.length === 0) return;
+    const topScore = Math.max(...projectClips.map((c) => c.viralScore || 80));
+    const entry: SavedProject = {
+      id: src.id,
+      title: src.title,
+      platform: src.platform || src.kind,
+      duration: src.duration,
+      clipCount: projectClips.length,
+      topViralScore: topScore,
+      thumbnailUrl: src.thumbnailUrl,
+      remoteUrl: src.remoteUrl,
+      createdAt: new Date().toISOString(),
+      captionSource: src.captionSource,
+      clipsJson: JSON.stringify(projectClips),
+    };
+    setGallery(saveProjectToGallery(entry));
+  };
+
+  const handleOpenSavedProject = (proj: SavedProject) => {
+    try {
+      const parsedClips = JSON.parse(proj.clipsJson) as ReelClip[];
+      if (!Array.isArray(parsedClips) || parsedClips.length === 0) {
+        showToast('Could not open saved project clips.');
+        return;
+      }
+      const parsedUrl = proj.remoteUrl ? parseVideoUrl(proj.remoteUrl) : null;
+      const waveform = generateSyntheticWaveform(proj.title.length * 17, 160);
+      const restoredSource: VideoSource = {
+        id: proj.id,
+        kind: parsedUrl?.kind === 'youtube' ? 'youtube' : 'demo',
+        title: proj.title,
+        duration: proj.duration,
+        width: 1920,
+        height: 1080,
+        remoteUrl: proj.remoteUrl,
+        youtubeId: parsedUrl?.youtubeId,
+        thumbnailUrl: proj.thumbnailUrl,
+        platform: proj.platform,
+        demoVariant: 'podcast',
+        waveform,
+        hasRealAudio: Boolean(parsedUrl?.youtubeId),
+        corsRestricted: Boolean(parsedUrl?.youtubeId),
+      };
+      replaceSource(restoredSource);
+      setClips(parsedClips);
+      setActiveClipId(parsedClips[0].id);
+      setGalleryOpen(false);
+      setView('studio');
+      showToast(`Re-opened "${proj.title}" from Gallery!`);
+    } catch {
+      showToast('Saved project could not be loaded.');
+    }
+  };
+
+  const handleJoinWaitlist = (planId: PlanTier['id']) => {
+    const updated: UserAccount = { ...account, waitlistPlan: planId };
+    setAccount(updated);
+    saveAccount(updated);
+    showToast('Early access saved! You will get priority UPI launch pricing.');
+  };
+
+  const handleUpdateAccount = (next: UserAccount) => {
+    setAccount(next);
+    saveAccount(next);
+    showToast(next.isGuest ? 'Signed out.' : `Welcome, ${next.name}!`);
   };
 
   // Clean up previous local blob URL to prevent memory leaks on Android
@@ -204,11 +293,13 @@ export function App() {
 
   const handleImportFile = async (file: File) => {
     setIsImporting(true);
+    setProcessStage(0);
     setImportStatus('Reading video dimensions & duration...');
     try {
       const objectUrl = URL.createObjectURL(file);
       const meta = await probeVideoMetadata(objectUrl);
 
+      setProcessStage(1);
       setImportStatus('Analyzing audio waveform for viral energy spikes...');
       const { waveform, hasRealAudio } = await extractWaveformFromFile(file, 160);
 
@@ -227,14 +318,11 @@ export function App() {
         hasRealAudio,
       };
 
-      const sliced = autoSliceClips(meta.duration, waveform, 25, newSource.title);
-      replaceSource(newSource);
-      setClips(sliced);
-      setActiveClipId(sliced[0].id);
-      setView('studio');
-      showToast(`Sliced ${sliced.length} reel cuts from "${cleanTitle}"!`);
+      setProcessStage(2);
+      setImportStatus('Finding top viral reel cuts...');
+      let sliced = autoSliceClips(meta.duration, waveform, 25, newSource.title);
 
-      // Automatically transcribe & sync the first clip if user saved a Whisper API key
+      // Auto-transcribe + AI Curate viral moments when user has a Groq/OpenAI key saved!
       try {
         const rawCfg = localStorage.getItem('nexcut-transcriber-cfg-v1');
         if (rawCfg) {
@@ -244,35 +332,55 @@ export function App() {
             sourceLang?: string;
           };
           if (cfg.apiKey?.trim()) {
+            setImportStatus('AI transcribing spoken audio & syncing words...');
+            const prov = cfg.provider === 'openai' ? 'openai' : 'groq';
             const firstClip = sliced[0];
-            showToast('Auto-transcribing spoken audio...');
             const { words, detectedLang } = await transcribeClipWithWhisper(
               newSource,
               firstClip,
-              cfg.provider === 'openai' ? 'openai' : 'groq',
+              prov,
               cfg.apiKey.trim(),
               cfg.sourceLang || 'auto'
             );
             if (words.length > 0) {
-              setClips((prev) =>
-                prev.map((c) =>
+              newSource.captionSource = 'local-whisper';
+              const curated = await curateViralClipsWithAI(
+                words,
+                newSource.title,
+                meta.duration,
+                cfg.apiKey.trim(),
+                prov
+              ).catch(() => []);
+              if (curated.length > 0) {
+                sliced = curated;
+              } else {
+                sliced = sliced.map((c) =>
                   c.id === firstClip.id
                     ? { ...c, words, originalWords: words, captionLang: detectedLang, captionOffset: 0 }
                     : c
-                )
-              );
-              showToast(`Auto-synced ${words.length} real spoken words!`);
+                );
+              }
             }
           }
         }
       } catch {
-        // Keep waveform-timed fallback silently if auto-transcribe fails
+        // Keep clean waveform-sliced cuts if AI transcribe fails
       }
+
+      setProcessStage(3);
+      replaceSource(newSource);
+      setClips(sliced);
+      setActiveClipId(sliced[0].id);
+      persistProjectToGallery(newSource, sliced);
+      setAccount((prev) => deductCredits(prev, meta.duration / 60));
+      setView('studio');
+      showToast(`Ready! ${sliced.length} reel cuts from "${cleanTitle}"!`);
     } catch {
       showToast('Could not open that video file. Try MP4 or WebM.');
     } finally {
       setIsImporting(false);
       setImportStatus('');
+      setProcessStage(0);
     }
   };
 
@@ -287,6 +395,7 @@ export function App() {
       const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 4000);
       if (liveHealth?.ok && !parsed.isDirectMedia) {
         setServerHealth(liveHealth);
+        setProcessStage(1);
         setImportStatus('Analyzing link & fetching real synced captions...');
         let groqKey = '';
         try {
@@ -334,9 +443,12 @@ export function App() {
             corsRestricted: false,
           };
 
+          setProcessStage(3);
           replaceSource(newSource);
           setClips(analyzed.clips);
           setActiveClipId(firstClip.id);
+          persistProjectToGallery(newSource, analyzed.clips);
+          setAccount((prev) => deductCredits(prev, analyzed.duration / 60));
           setView('studio');
           showToast(
             analyzed.captionSource === 'youtube-subs'
@@ -511,6 +623,12 @@ export function App() {
           onOpenDemo={handleOpenDemo}
           onOpenInstall={() => setInstallOpen(true)}
           onOpenServer={() => setServerOpen(true)}
+          onOpenGallery={() => setGalleryOpen(true)}
+          onOpenPricing={() => setPricingOpen(true)}
+          onOpenAuth={() => setAuthOpen(true)}
+          galleryCount={gallery.length}
+          creditsRemaining={account.creditsRemaining}
+          accountName={account.name}
           serverConnected={Boolean(serverHealth?.ok)}
           isImporting={isImporting}
           importStatus={importStatus}
@@ -572,6 +690,35 @@ export function App() {
         open={serverOpen}
         onClose={() => setServerOpen(false)}
         onHealthChange={(h) => setServerHealth(h?.ok ? h : null)}
+      />
+
+      <GalleryView
+        open={galleryOpen}
+        projects={gallery}
+        onClose={() => setGalleryOpen(false)}
+        onOpenProject={handleOpenSavedProject}
+        onDeleteProject={(id) => setGallery(deleteProjectFromGallery(id))}
+      />
+
+      <PricingModal
+        open={pricingOpen}
+        onClose={() => setPricingOpen(false)}
+        account={account}
+        onJoinWaitlist={handleJoinWaitlist}
+      />
+
+      <AuthModal
+        open={authOpen}
+        onClose={() => setAuthOpen(false)}
+        account={account}
+        onUpdateAccount={handleUpdateAccount}
+        onOpenPricing={() => setPricingOpen(true)}
+      />
+
+      <ProcessingOverlay
+        open={isImporting}
+        statusText={importStatus}
+        stageIndex={processStage}
       />
 
       {/* Sleek Toast Notification */}

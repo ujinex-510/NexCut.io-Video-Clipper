@@ -3,7 +3,9 @@ import {
   ArrowRight,
   Captions,
   Cloud,
+  Crown,
   Download,
+  Film,
   Flame,
   Link2,
   Loader2,
@@ -14,6 +16,7 @@ import {
   Smartphone,
   Sparkles,
   UploadCloud,
+  User,
   Wand2,
   Zap,
 } from 'lucide-react';
@@ -39,6 +42,12 @@ interface LandingHeroProps {
   onOpenDemo: (demoId: string) => void;
   onOpenInstall: () => void;
   onOpenServer: () => void;
+  onOpenGallery: () => void;
+  onOpenPricing: () => void;
+  onOpenAuth: () => void;
+  galleryCount: number;
+  creditsRemaining: number;
+  accountName: string;
   serverConnected: boolean;
   isImporting: boolean;
   importStatus: string;
@@ -55,6 +64,12 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
   onOpenDemo,
   onOpenInstall,
   onOpenServer,
+  onOpenGallery,
+  onOpenPricing,
+  onOpenAuth,
+  galleryCount,
+  creditsRemaining,
+  accountName,
   serverConnected,
   isImporting,
   importStatus,
@@ -198,16 +213,42 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={onOpenGallery}
+              className="rounded-full border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-2.5 sm:px-3 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition"
+              title="Open saved Project Gallery"
+            >
+              <Film className="h-3.5 w-3.5 text-cyan-300" />
+              <span className="hidden md:inline">Gallery</span>
+              {galleryCount > 0 && (
+                <span className="rounded-full bg-cyan-500/25 px-1.5 py-0 text-[10px] font-mono text-cyan-200">
+                  {galleryCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenPricing}
+              className="hidden sm:inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-200 transition"
+              title="Plans & Credits"
+            >
+              <Crown className="h-3.5 w-3.5 text-amber-300" />
+              <span className="hidden lg:inline">Plans</span>
+              <span className="font-mono text-[10px] text-amber-100">{creditsRemaining}m</span>
+            </button>
+
             <button
               type="button"
               onClick={onOpenServer}
-              className={`rounded-full border px-3 py-2 text-xs font-semibold inline-flex items-center gap-1.5 transition ${
+              className={`rounded-full border px-2.5 sm:px-3 py-2 text-xs font-semibold inline-flex items-center gap-1.5 transition ${
                 serverConnected
                   ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
                   : 'border-white/15 bg-white/[0.06] text-white/80 hover:bg-white/[0.12]'
               }`}
-              title="Connect low-data Link Engine server"
+              title="Link Engine status"
             >
               <span
                 className={`h-2 w-2 rounded-full ${
@@ -215,27 +256,40 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
                 }`}
               />
               <Cloud className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{serverConnected ? 'Link Live' : 'Link Engine'}</span>
+              <span className="hidden xl:inline">{serverConnected ? 'Link Live' : 'Link Engine'}</span>
             </button>
+
+            <button
+              type="button"
+              onClick={onOpenAuth}
+              className="rounded-full border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-2.5 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition"
+              title={accountName}
+            >
+              <User className="h-3.5 w-3.5 text-pink-300" />
+            </button>
+
             <button
               type="button"
               onClick={onOpenInstall}
-              className="rounded-full border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-3 sm:px-4 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition"
+              className="hidden sm:inline-flex rounded-full border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-3 py-2 text-xs font-semibold text-white items-center gap-1.5 transition"
+              title="Install App on Android & Windows"
             >
               {platform.isAndroid ? (
                 <Smartphone className="h-3.5 w-3.5 text-cyan-300" />
               ) : (
                 <Monitor className="h-3.5 w-3.5 text-pink-300" />
               )}
-              <span className="hidden sm:inline">Get App</span>
-              <span className="sm:hidden">Install</span>
+              <span className="hidden lg:inline">App</span>
             </button>
+
             <button
               type="button"
               onClick={() => onOpenDemo(DEMO_PROJECTS[0].id)}
-              className="nx-gradient-btn rounded-full px-4 py-2 text-xs font-extrabold text-white inline-flex items-center gap-1.5"
+              className="nx-gradient-btn rounded-full px-3.5 sm:px-4 py-2 text-xs font-extrabold text-white inline-flex items-center gap-1.5"
             >
-              <Play className="h-3.5 w-3.5 fill-current" /> Open Studio
+              <Play className="h-3.5 w-3.5 fill-current" />
+              <span className="hidden sm:inline">Open Studio</span>
+              <span className="sm:hidden">Studio</span>
             </button>
           </div>
         </div>
