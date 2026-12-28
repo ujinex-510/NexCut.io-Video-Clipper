@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Captions,
+  Cloud,
   Download,
   Flame,
   Link2,
@@ -37,6 +38,8 @@ interface LandingHeroProps {
   onImportUrl: (url: string) => Promise<void>;
   onOpenDemo: (demoId: string) => void;
   onOpenInstall: () => void;
+  onOpenServer: () => void;
+  serverConnected: boolean;
   isImporting: boolean;
   importStatus: string;
   platform: PlatformInfo;
@@ -51,6 +54,8 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
   onImportUrl,
   onOpenDemo,
   onOpenInstall,
+  onOpenServer,
+  serverConnected,
   isImporting,
   importStatus,
   platform,
@@ -194,6 +199,24 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenServer}
+              className={`rounded-full border px-3 py-2 text-xs font-semibold inline-flex items-center gap-1.5 transition ${
+                serverConnected
+                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'border-white/15 bg-white/[0.06] text-white/80 hover:bg-white/[0.12]'
+              }`}
+              title="Connect low-data Link Engine server"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  serverConnected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400/80'
+                }`}
+              />
+              <Cloud className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{serverConnected ? 'Link Live' : 'Link Engine'}</span>
+            </button>
             <button
               type="button"
               onClick={onOpenInstall}

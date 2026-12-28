@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: nexcut-link-engine
+    runtime: docker
+    rootDir: server
+    dockerfilePath: Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 8787

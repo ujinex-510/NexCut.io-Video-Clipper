@@ -19,11 +19,20 @@ import {
 } from './utils/audioAnalyzer';
 import { fetchYouTubeMeta, parseVideoUrl } from './utils/urlParser';
 import { APP_CONFIG } from './config';
+import {
+  ServerHealth,
+  analyzeLinkWithServer,
+  buildServerClipStreamUrl,
+  checkServerHealth,
+  getSavedServerUrl,
+} from './utils/serverApi';
+import { transcribeClipWithWhisper } from './utils/transcriber';
 import { AuroraBackground } from './components/AuroraBackground';
 import { LandingHero } from './components/LandingHero';
 import { Studio } from './components/Studio';
 import { ExportModal } from './components/ExportModal';
 import { InstallModal } from './components/InstallModal';
+import { ServerModal } from './components/ServerModal';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -60,6 +69,8 @@ export function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [exportAutoStart, setExportAutoStart] = useState(false);
   const [installOpen, setInstallOpen] = useState(false);
+  const [serverOpen, setServerOpen] = useState(false);
+  const [serverHealth, setServerHealth] = useState<ServerHealth | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [platform, setPlatform] = useState<PlatformInfo>(() => detectPlatform());
   const installPromptRef = useRef<BeforeInstallPromptEvent | null>(null);
@@ -80,6 +91,10 @@ export function App() {
     };
     window.addEventListener('resize', handleResize);
     window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    // Silently check if a Link Engine backend (Render/HF/local) is connected
+    void checkServerHealth(undefined, 900).then((h) => {
+      if (h?.ok) setServerHealth(h);
+    });
     return () => {
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
@@ -218,6 +233,41 @@ export function App() {
       setActiveClipId(sliced[0].id);
       setView('studio');
       showToast(`Sliced ${sliced.length} reel cuts from "${cleanTitle}"!`);
+
+      // Automatically transcribe & sync the first clip if user saved a Whisper API key
+      try {
+        const rawCfg = localStorage.getItem('nexcut-transcriber-cfg-v1');
+        if (rawCfg) {
+          const cfg = JSON.parse(rawCfg) as {
+            provider?: 'groq' | 'openai';
+            apiKey?: string;
+            sourceLang?: string;
+          };
+          if (cfg.apiKey?.trim()) {
+            const firstClip = sliced[0];
+            showToast('Auto-transcribing spoken audio...');
+            const { words, detectedLang } = await transcribeClipWithWhisper(
+              newSource,
+              firstClip,
+              cfg.provider === 'openai' ? 'openai' : 'groq',
+              cfg.apiKey.trim(),
+              cfg.sourceLang || 'auto'
+            );
+            if (words.length > 0) {
+              setClips((prev) =>
+                prev.map((c) =>
+                  c.id === firstClip.id
+                    ? { ...c, words, originalWords: words, captionLang: detectedLang, captionOffset: 0 }
+                    : c
+                )
+              );
+              showToast(`Auto-synced ${words.length} real spoken words!`);
+            }
+          }
+        }
+      } catch {
+        // Keep waveform-timed fallback silently if auto-transcribe fails
+      }
     } catch {
       showToast('Could not open that video file. Try MP4 or WebM.');
     } finally {
@@ -232,7 +282,71 @@ export function App() {
 
     setIsImporting(true);
     try {
-      // If the optional local companion server (npm run server) is running, fetch real MP4 automatically
+      // 1) Preferred low-data path: Connected Cloud/Local Link Engine (/analyze + /clip + /render)
+      const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
+      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 900);
+      if (liveHealth?.ok && !parsed.isDirectMedia) {
+        setServerHealth(liveHealth);
+        setImportStatus('AI analyzing link & fetching synced captions (zero big download)...');
+        let groqKey = '';
+        try {
+          const rawCfg = localStorage.getItem('nexcut-transcriber-cfg-v1');
+          if (rawCfg) {
+            const parsedCfg = JSON.parse(rawCfg);
+            if (parsedCfg.provider === 'groq' && typeof parsedCfg.apiKey === 'string') {
+              groqKey = parsedCfg.apiKey.trim();
+            }
+          }
+        } catch {
+          // ignore
+        }
+
+        const analyzed = await analyzeLinkWithServer(
+          liveHealth.url,
+          parsed.normalizedUrl,
+          25,
+          groqKey || undefined
+        );
+        const firstClip = analyzed.clips[0];
+        const waveform = generateSyntheticWaveform(analyzed.title.length * 17, 160);
+        const clipStreamUrl = firstClip
+          ? buildServerClipStreamUrl(liveHealth.url, parsed.normalizedUrl, firstClip, visual)
+          : undefined;
+
+        const newSource: VideoSource = {
+          id: `srv-${Date.now()}`,
+          kind: 'url',
+          title: analyzed.title,
+          author: analyzed.author,
+          duration: analyzed.duration,
+          width: analyzed.width,
+          height: analyzed.height,
+          objectUrl: clipStreamUrl,
+          remoteUrl: parsed.normalizedUrl,
+          serverPoweredUrl: liveHealth.url,
+          captionSource: analyzed.captionSource,
+          thumbnailUrl: analyzed.thumbnailUrl || parsed.thumbnailUrl,
+          platform: `${parsed.platform} · Cloud`,
+          waveform,
+          hasRealAudio: true,
+          corsRestricted: false,
+        };
+
+        replaceSource(newSource);
+        setClips(analyzed.clips);
+        setActiveClipId(firstClip.id);
+        setView('studio');
+        showToast(
+          analyzed.captionSource === 'youtube-subs'
+            ? `Synced ${analyzed.wordCount} real captions from video!`
+            : analyzed.captionSource === 'groq-whisper'
+            ? `AI Whisper synced ${analyzed.wordCount} spoken words!`
+            : `Cut ${analyzed.clips.length} clips! Ready to transcribe & render.`
+        );
+        return;
+      }
+
+      // Legacy direct local download fallback
       if (parsed.kind === 'youtube' || (!parsed.isDirectMedia && parsed.valid)) {
         const localFile = await tryCompanionDownload(parsed.normalizedUrl);
         if (localFile) {
@@ -357,6 +471,20 @@ export function App() {
     setExportOpen(true);
   };
 
+  const handleSelectClip = (clipId: string) => {
+    setActiveClipId(clipId);
+    const chosen = clips.find((c) => c.id === clipId);
+    if (chosen && source?.serverPoweredUrl && source.remoteUrl) {
+      const nextStream = buildServerClipStreamUrl(
+        source.serverPoweredUrl,
+        source.remoteUrl,
+        chosen,
+        visual
+      );
+      setSource((prev) => (prev ? { ...prev, objectUrl: nextStream } : prev));
+    }
+  };
+
   const activeClip = clips.find((c) => c.id === activeClipId) ?? clips[0];
 
   return (
@@ -371,6 +499,8 @@ export function App() {
           onImportUrl={handleImportUrl}
           onOpenDemo={handleOpenDemo}
           onOpenInstall={() => setInstallOpen(true)}
+          onOpenServer={() => setServerOpen(true)}
+          serverConnected={Boolean(serverHealth?.ok)}
           isImporting={isImporting}
           importStatus={importStatus}
           platform={platform}
@@ -380,7 +510,7 @@ export function App() {
           source={source}
           clips={clips}
           activeClipId={activeClip.id}
-          onSelectClip={setActiveClipId}
+          onSelectClip={handleSelectClip}
           onUpdateClips={setClips}
           captions={captions}
           onUpdateCaptions={setCaptions}
@@ -424,6 +554,12 @@ export function App() {
         platform={platform}
         canInstallPrompt={canInstallPrompt}
         onTriggerInstall={handleTriggerInstall}
+      />
+
+      <ServerModal
+        open={serverOpen}
+        onClose={() => setServerOpen(false)}
+        onHealthChange={(h) => setServerHealth(h?.ok ? h : null)}
       />
 
       {/* Sleek Toast Notification */}

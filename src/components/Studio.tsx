@@ -166,10 +166,10 @@ export const Studio: React.FC<StudioProps> = ({
   useEffect(() => {
     setCurrentTime(activeClip.start);
     if (videoRef.current && (source.kind === 'file' || source.kind === 'url')) {
-      videoRef.current.currentTime = activeClip.start;
+      videoRef.current.currentTime = source.serverPoweredUrl ? 0 : activeClip.start;
     }
     setBulkDraft(activeClip.words.map((w) => w.text).join(' '));
-  }, [activeClip.id, activeClip.start, source.kind]);
+  }, [activeClip.id, activeClip.start, source.kind, source.serverPoweredUrl]);
 
   // Keep HTMLVideoElement & YouTube embed audio/speed synced
   useEffect(() => {
@@ -227,11 +227,13 @@ export const Studio: React.FC<StudioProps> = ({
       const vid = videoRef.current;
       const useRealVideo = (source.kind === 'file' || source.kind === 'url') && vid && vid.readyState >= 2;
 
+      const isSegmentStream = Boolean(source.serverPoweredUrl);
+
       if (isPlaying) {
         if (useRealVideo && vid) {
-          t = vid.currentTime;
+          t = isSegmentStream ? activeClip.start + vid.currentTime : vid.currentTime;
           if (t >= activeClip.end - 0.04) {
-            vid.currentTime = activeClip.start;
+            vid.currentTime = isSegmentStream ? 0 : activeClip.start;
             t = activeClip.start;
           }
         } else {
@@ -328,11 +330,16 @@ export const Studio: React.FC<StudioProps> = ({
       }
     }
     const vid = videoRef.current;
+    const isSegmentStream = Boolean(source.serverPoweredUrl);
     if (vid && (source.kind === 'file' || source.kind === 'url')) {
       if (next) {
         vid.muted = isMuted;
         vid.volume = volume;
-        if (vid.currentTime < activeClip.start || vid.currentTime >= activeClip.end) {
+        if (isSegmentStream) {
+          if (vid.currentTime >= activeClip.end - activeClip.start - 0.1) {
+            vid.currentTime = 0;
+          }
+        } else if (vid.currentTime < activeClip.start || vid.currentTime >= activeClip.end) {
           vid.currentTime = activeClip.start;
         }
         vid.play().catch((err) => {
@@ -350,7 +357,9 @@ export const Studio: React.FC<StudioProps> = ({
     setCurrentTime(clamped);
     currentTimeRef.current = clamped;
     if (videoRef.current && (source.kind === 'file' || source.kind === 'url')) {
-      videoRef.current.currentTime = clamped;
+      videoRef.current.currentTime = source.serverPoweredUrl
+        ? Math.max(0, clamped - activeClip.start)
+        : clamped;
     }
     if (youtubeMode === 'embed' && source.kind === 'youtube') {
       sendYouTubeCmd('seekTo', [clamped, true]);
@@ -1417,7 +1426,7 @@ export const Studio: React.FC<StudioProps> = ({
           crossOrigin={source.kind === 'url' && !ytFallbackNoCors ? 'anonymous' : undefined}
           className="hidden"
           onLoadedMetadata={(e) => {
-            e.currentTarget.currentTime = activeClip.start;
+            e.currentTarget.currentTime = source.serverPoweredUrl ? 0 : activeClip.start;
           }}
           onError={() => {
             if (source.kind === 'url' && !ytFallbackNoCors) {

@@ -22,6 +22,7 @@ import {
   triggerTextDownload,
 } from '../utils/captions';
 import { formatTimeShort } from '../utils/audioAnalyzer';
+import { renderFinalMp4OnServer } from '../utils/serverApi';
 
 interface ExportModalProps {
   open: boolean;
@@ -162,13 +163,48 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       ? allClips.filter((c) => c.selectedForExport)
       : [activeClip];
 
-  const isYouTubeOrBlocked = source.kind === 'youtube' || source.corsRestricted;
+  const isYouTubeOrBlocked =
+    !source.serverPoweredUrl && (source.kind === 'youtube' || source.corsRestricted);
 
   const renderSingleClip = async (
     clip: ReelClip,
     clipIdx: number,
     totalClips: number
   ): Promise<ExportResult> => {
+    // Fast low-data path: render final MP4 with burned-in synced captions + audible AAC audio on Link Engine server!
+    if (source.serverPoweredUrl && source.remoteUrl) {
+      setStatusText(
+        `Cloud cutting ${clipIdx + 1}/${totalClips}: ${clip.title} (burning synced captions + AAC audio)...`
+      );
+      setProgress(Math.round(((clipIdx + 0.25) / totalClips) * 100));
+      const blob = await renderFinalMp4OnServer(
+        source.serverPoweredUrl,
+        source.remoteUrl,
+        clip,
+        captions,
+        visual,
+        options.resolution
+      );
+      const url = URL.createObjectURL(blob);
+      const slug =
+        clip.title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'nexcut-reel';
+      setProgress(Math.round(((clipIdx + 1) / totalClips) * 100));
+      return {
+        clipId: clip.id,
+        title: clip.title,
+        url,
+        blob,
+        filename: `${slug}-${visual.aspectRatio.replace(':', 'x')}-${options.resolution}.mp4`,
+        mime: 'video/mp4',
+        sizeMB: (blob.size / (1024 * 1024)).toFixed(2),
+        durationSec: Math.max(2, clip.end - clip.start),
+        hasAudio: true,
+      };
+    }
+
     const dims = getExportDimensions(visual.aspectRatio, options.resolution);
     const renderCanvas = document.createElement('canvas');
     renderCanvas.width = dims.width;

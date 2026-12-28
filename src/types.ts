@@ -72,6 +72,8 @@ export interface VideoSource {
   objectUrl?: string;
   sourceFile?: File;
   remoteUrl?: string;
+  serverPoweredUrl?: string; // Connected Link Engine URL when source uses server-side cutting & burned-in MP4 export
+  captionSource?: 'youtube-subs' | 'groq-whisper' | 'local-whisper' | 'manual' | 'none';
   youtubeId?: string;
   thumbnailUrl?: string;
   platform?: string;
