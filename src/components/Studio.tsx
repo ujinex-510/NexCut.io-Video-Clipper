@@ -1276,23 +1276,50 @@ export const Studio: React.FC<StudioProps> = ({
         >
           {youtubeMode === 'embed' && source.youtubeId ? (
             <div className="relative h-full w-full bg-black overflow-hidden">
-              <iframe
-                ref={iframeRef}
-                key={`${source.youtubeId}-${Math.floor(activeClip.start)}-${Math.floor(activeClip.end)}`}
-                src={`https://www.youtube.com/embed/${source.youtubeId}?start=${Math.floor(activeClip.start)}&end=${Math.floor(activeClip.end)}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&modestbranding=1&rel=0&playsinline=1&mute=0`}
-                title={source.title}
-                onLoad={() => {
-                  // Subscribe to YouTube player state/time events & initialize full volume
-                  const win = iframeRef.current?.contentWindow;
-                  if (win) {
-                    win.postMessage(JSON.stringify({ event: 'listening', id: 1 }), '*');
-                  }
-                  sendYouTubeCmd('setVolume', [Math.round(volume * 100)]);
-                }}
-                className="h-full w-full border-0"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-              />
+              {(() => {
+                // Exact math to scale a 16:9 YouTube video to completely FILL 9:16 / 4:5 / 1:1 with ZERO black bars!
+                const srcRatio = 16 / 9;
+                const dstRatio = activeAspect.width / activeAspect.height;
+                const shouldFill = visual.cropMode === 'cover' && dstRatio < srcRatio;
+                const widthPct = shouldFill ? (srcRatio / dstRatio) * 100 * (visual.zoom || 1) : 100 * (visual.zoom || 1);
+                const maxPan = Math.max(0, widthPct - 100);
+                const leftPct = shouldFill ? -maxPan * visual.focalX : (100 - widthPct) * 0.5;
+                return (
+                  <iframe
+                    ref={iframeRef}
+                    key={`${source.youtubeId}-${Math.floor(activeClip.start)}-${Math.floor(activeClip.end)}`}
+                    src={`https://www.youtube.com/embed/${source.youtubeId}?start=${Math.floor(activeClip.start)}&end=${Math.floor(activeClip.end)}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&modestbranding=1&rel=0&playsinline=1&mute=0`}
+                    title={source.title}
+                    onLoad={() => {
+                      const win = iframeRef.current?.contentWindow;
+                      if (win) {
+                        win.postMessage(JSON.stringify({ event: 'listening', id: 1 }), '*');
+                      }
+                      sendYouTubeCmd('setVolume', [Math.round(volume * 100)]);
+                    }}
+                    className="border-0 transition-all duration-200"
+                    style={
+                      shouldFill
+                        ? {
+                            position: 'absolute',
+                            top: 0,
+                            left: `${leftPct}%`,
+                            height: '100%',
+                            width: `${widthPct}%`,
+                            maxWidth: 'none',
+                          }
+                        : {
+                            position: 'absolute',
+                            inset: 0,
+                            width: '100%',
+                            height: '100%',
+                          }
+                    }
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                  />
+                );
+              })()}
               {/* Live transparent animated captions/hook/progress overlay on top of real YouTube video */}
               <canvas
                 ref={canvasRef}
@@ -1333,8 +1360,31 @@ export const Studio: React.FC<StudioProps> = ({
       )}
 
       {source.kind === 'youtube' && source.youtubeId && youtubeMode === 'embed' && (
-        <div className="w-full max-w-xl text-center rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-100/90">
-          Playing real YouTube video &amp; audio with live caption overlay. Click directly inside the YouTube video or press <strong className="text-white">Play</strong> below. For HD burned-in export, drop a local MP4 or run <code className="font-mono text-cyan-200">npm run server</code>.
+        <div className="w-full max-w-xl flex flex-col sm:flex-row items-center justify-center gap-2 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-100/90">
+          {visual.cropMode === 'cover' && activeAspect.height > activeAspect.width ? (
+            <div className="flex items-center gap-2 w-full">
+              <span className="font-mono text-[10px] text-emerald-200 shrink-0">
+                9:16 FULL FRAME · PAN
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={visual.focalX}
+                onChange={(e) => onUpdateVisual({ ...visual, focalX: Number(e.target.value) })}
+                className="nx-slider flex-1"
+                title="Pan speaker left or right inside the 9:16 frame"
+              />
+              <span className="font-mono text-[10px] text-white/70 shrink-0">
+                {Math.round(visual.focalX * 100)}%
+              </span>
+            </div>
+          ) : (
+            <span>
+              Playing real YouTube video &amp; audio — click <strong className="text-white">Fill</strong> above to crop 16:9 full-frame into 9:16!
+            </span>
+          )}
         </div>
       )}
 
