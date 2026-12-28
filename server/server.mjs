@@ -21,6 +21,48 @@ const PORT = Number(process.env.PORT || 8787);
 const TMP_DIR = path.join(os.tmpdir(), 'nexcut-engine');
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
+// Cached startup probe so /health replies in <1ms on low-CPU free tiers
+let cachedHealth = {
+  ok: true,
+  service: 'nexcut-link-engine',
+  ytdlp: false,
+  ytdlpVersion: null,
+  ytdlpCmd: ['yt-dlp'],
+  ffmpeg: false,
+  serverWhisper: Boolean(process.env.GROQ_API_KEY),
+};
+
+async function runYtDlp(args, timeoutMs = 120_000) {
+  const [cmd, ...prefix] = cachedHealth.ytdlpCmd;
+  const res = await runCmd(cmd, [...prefix, ...args], timeoutMs);
+  if (res.code === 0) return res;
+  // Fallback to python3 -m yt_dlp if binary wrapper fails
+  if (cmd !== 'python3') {
+    return await runCmd('python3', ['-m', 'yt_dlp', ...args], timeoutMs);
+  }
+  return res;
+}
+
+async function probeToolsOnStartup() {
+  const ff = await runCmd('ffmpeg', ['-version'], 15_000);
+  cachedHealth.ffmpeg = ff.code === 0;
+
+  let yt = await runCmd('yt-dlp', ['--version'], 20_000);
+  if (yt.code === 0) {
+    cachedHealth.ytdlp = true;
+    cachedHealth.ytdlpVersion = yt.stdout.trim();
+    cachedHealth.ytdlpCmd = ['yt-dlp'];
+  } else {
+    yt = await runCmd('python3', ['-m', 'yt_dlp', '--version'], 25_000);
+    if (yt.code === 0) {
+      cachedHealth.ytdlp = true;
+      cachedHealth.ytdlpVersion = yt.stdout.trim();
+      cachedHealth.ytdlpCmd = ['python3', '-m', 'yt_dlp'];
+    }
+  }
+  console.log('[startup probe]', JSON.stringify(cachedHealth));
+}
+
 // Lightweight hook keywords for AI-style viral clip ranking (English + Hinglish)
 const HOOK_WORDS = [
   'secret', 'stop', 'never', 'always', 'why', 'how', 'mistake', 'truth',
@@ -163,8 +205,7 @@ async function transcribeViaGroqAudio(targetUrl, groqKey, maxDurationSec) {
   const audioFile = path.join(TMP_DIR, `audio-${Date.now()}.mp3`);
   try {
     // Download only tiny 48kbps mono audio (even 10 minutes is only ~3.5 MB!)
-    const dl = await runCmd(
-      'yt-dlp',
+    const dl = await runYtDlp(
       [
         '-f', 'bestaudio[abr<=96]/bestaudio',
         '--extract-audio',
@@ -402,11 +443,10 @@ async function downloadClipSegment(url, start, end, outRawFile) {
     '-o', outRawFile,
     url,
   ];
-  const dl = await runCmd('yt-dlp', args, 150_000);
+  const dl = await runYtDlp(args, 150_000);
   if (dl.code === 0 && fs.existsSync(outRawFile)) return true;
   // Retry without force-keyframes if remote server refuses range cutting
-  const fallback = await runCmd(
-    'yt-dlp',
+  const fallback = await runYtDlp(
     ['-f', 'best[ext=mp4][height<=720]/best', '--merge-output-format', 'mp4', '-o', outRawFile, url],
     180_000
   );
@@ -425,18 +465,12 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (reqUrl.pathname === '/health') {
-      const [yt, ff] = await Promise.all([
-        runCmd('/usr/local/bin/yt-dlp', ['--version'], 15000).then((r) =>
-          r.code === 0 ? r : runCmd('yt-dlp', ['--version'], 15000)
-        ),
-        runCmd('ffmpeg', ['-version'], 15000),
-      ]);
       sendJson(res, 200, {
-        ok: yt.code === 0 && ff.code === 0,
+        ok: cachedHealth.ytdlp && cachedHealth.ffmpeg,
         service: 'nexcut-link-engine',
-        ytdlp: yt.code === 0,
-        ytdlpVersion: yt.code === 0 ? yt.stdout.trim() : null,
-        ffmpeg: ff.code === 0,
+        ytdlp: cachedHealth.ytdlp,
+        ytdlpVersion: cachedHealth.ytdlpVersion,
+        ffmpeg: cachedHealth.ffmpeg,
         serverWhisper: Boolean(process.env.GROQ_API_KEY),
       });
       return;
@@ -454,8 +488,7 @@ const server = http.createServer(async (req, res) => {
       const clipDuration = Math.max(12, Math.min(90, Number(body.clipDuration) || 25));
       const groqApiKey = String(body.groqApiKey || process.env.GROQ_API_KEY || '').trim();
 
-      const infoRes = await runCmd(
-        'yt-dlp',
+      const infoRes = await runYtDlp(
         ['--dump-single-json', '--no-download', '--no-playlist', targetUrl],
         45_000
       );
@@ -476,8 +509,7 @@ const server = http.createServer(async (req, res) => {
       let words = [];
       let captionSource = 'none';
       const subPrefix = path.join(TMP_DIR, `sub-${Date.now()}`);
-      await runCmd(
-        'yt-dlp',
+      await runYtDlp(
         [
           '--skip-download',
           '--write-sub',
@@ -712,4 +744,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`NexCut.io Link Engine listening on http://0.0.0.0:${PORT}`);
+  void probeToolsOnStartup();
 });

@@ -3,12 +3,11 @@ FROM node:22-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     python3 \
-    curl \
+    python3-pip \
     ca-certificates \
     fonts-dejavu-core \
-  && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp \
-  && chmod a+rx /usr/local/bin/yt-dlp \
-  && /usr/local/bin/yt-dlp --version \
+  && python3 -m pip install --no-cache-dir --break-system-packages -U yt-dlp \
+  && python3 -m yt_dlp --version \
   && ffmpeg -version | head -n 1 \
   && rm -rf /var/lib/apt/lists/*
 
