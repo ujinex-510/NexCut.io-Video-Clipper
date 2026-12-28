@@ -22,6 +22,11 @@ import {
 } from '../utils/transcriber';
 import { applyAutoEmoji, retimingWordsFromText } from '../utils/captions';
 import { formatTimeShort } from '../utils/audioAnalyzer';
+import {
+  analyzeLinkWithServer,
+  checkServerHealth,
+  getSavedServerUrl,
+} from '../utils/serverApi';
 
 interface TranscriberPanelProps {
   source: VideoSource;
@@ -37,6 +42,7 @@ interface TranscriberPanelProps {
   onSeek: (time: number) => void;
   onToggleMic: () => void;
   onOpenSrtPicker: () => void;
+  onOpenServer?: () => void;
   toast: (msg: string) => void;
 }
 
@@ -71,6 +77,7 @@ export const TranscriberPanel: React.FC<TranscriberPanelProps> = ({
   onSeek,
   onToggleMic,
   onOpenSrtPicker,
+  onOpenServer,
   toast,
 }) => {
   const initial = loadCfg();
@@ -89,8 +96,54 @@ export const TranscriberPanel: React.FC<TranscriberPanelProps> = ({
   const offset = clip.captionOffset ?? 0;
 
   const handleWhisperTranscribe = async () => {
+    // 1) If user pasted a YouTube / TikTok / Instagram link -> fetch REAL captions directly from the link (NO MP4 needed!)
+    if (!source.sourceFile && source.remoteUrl) {
+      setIsTranscribing(true);
+      try {
+        const srvUrl = source.serverPoweredUrl || getSavedServerUrl();
+        const health = await checkServerHealth(srvUrl, 1500);
+        if (!health?.ok) {
+          setIsTranscribing(false);
+          toast('Connect the free Link Engine server once to generate captions straight from any link!');
+          onOpenServer?.();
+          return;
+        }
+        const analyzed = await analyzeLinkWithServer(
+          health.url,
+          source.remoteUrl,
+          Math.max(15, Math.round(clip.end - clip.start)),
+          provider === 'groq' ? apiKey.trim() || undefined : undefined
+        );
+        const allWords = analyzed.clips.flatMap((c) => c.words);
+        const clipWords = allWords.filter((w) => w.end > clip.start && w.start < clip.end);
+        const finalWords = clipWords.length > 0 ? clipWords : analyzed.clips[0]?.words ?? [];
+        if (finalWords.length === 0) {
+          toast('No captions found on this link yet — add a free Groq API key so Whisper transcribes its audio directly!');
+          setShowKeyInput(true);
+          return;
+        }
+        onUpdateClip({
+          words: finalWords,
+          originalWords: finalWords,
+          captionLang: analyzed.captionSource,
+          captionOffset: 0,
+        });
+        onSetBulkDraft(finalWords.map((w) => w.text).join(' '));
+        toast(
+          analyzed.captionSource === 'youtube-subs'
+            ? `Synced ${finalWords.length} real captions directly from the link!`
+            : `AI Whisper synced ${finalWords.length} spoken words from the link!`
+        );
+      } catch (err) {
+        toast(err instanceof Error ? err.message : 'Could not fetch captions from link.');
+      } finally {
+        setIsTranscribing(false);
+      }
+      return;
+    }
+
     if (!source.sourceFile) {
-      toast('Upload a local MP4/WebM/MOV file to transcribe its exact audio track!');
+      toast('Paste a video link (with Link Engine connected) or use Live Mic / Import SRT.');
       return;
     }
     if (!apiKey.trim()) {
@@ -277,7 +330,11 @@ export const TranscriberPanel: React.FC<TranscriberPanelProps> = ({
         >
           {isTranscribing ? (
             <>
-              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Transcribing Audio...
+              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Fetching Real Captions...
+            </>
+          ) : source.remoteUrl && !source.sourceFile ? (
+            <>
+              <Sparkles className="h-3.5 w-3.5" /> Generate Captions From Link
             </>
           ) : (
             <>
@@ -286,10 +343,21 @@ export const TranscriberPanel: React.FC<TranscriberPanelProps> = ({
           )}
         </button>
 
-        {!source.sourceFile && (
-          <p className="text-[10px] text-amber-200/80 leading-snug">
-            Upload a local MP4/WebM/MOV for real Whisper audio sync, or use <strong>Live Mic</strong> / <strong>Import SRT</strong> below.
-          </p>
+        {!source.sourceFile && source.remoteUrl && !source.serverPoweredUrl && (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-400/25 bg-amber-500/10 px-2.5 py-2 text-[10px] text-amber-100/90 leading-snug">
+            <span>
+              No MP4 needed! Connect the free <strong>Link Engine</strong> server once so captions pull directly from your link.
+            </span>
+            {onOpenServer && (
+              <button
+                type="button"
+                onClick={onOpenServer}
+                className="shrink-0 rounded-lg bg-white text-black font-bold px-2 py-1 text-[10px] hover:bg-cyan-100 transition"
+              >
+                Connect
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -455,10 +523,22 @@ export const TranscriberPanel: React.FC<TranscriberPanelProps> = ({
         </div>
       ) : (
         <div className="space-y-1.5">
-          <p className="text-[10px] text-white/45">
-            Tap word to jump · <strong>⏱</strong> locks word to playhead · <strong>★</strong> toggles glow:
-          </p>
-          <div className="flex flex-wrap gap-1.5 max-h-[260px] overflow-y-auto nx-scroll pr-1">
+          {clip.words.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-white/15 bg-black/30 p-4 text-center text-[11px] text-white/55 leading-relaxed">
+              No dummy captions! Click{' '}
+              <strong className="text-cyan-200">
+                {source.remoteUrl && !source.sourceFile
+                  ? 'Generate Captions From Link'
+                  : 'Transcribe & Sync Audio'}
+              </strong>{' '}
+              above (or use <strong>Live Mic</strong> / <strong>Import SRT</strong>) to add real synced words.
+            </div>
+          ) : (
+            <>
+              <p className="text-[10px] text-white/45">
+                Tap word to jump · <strong>⏱</strong> locks word to playhead · <strong>★</strong> toggles glow:
+              </p>
+              <div className="flex flex-wrap gap-1.5 max-h-[260px] overflow-y-auto nx-scroll pr-1">
             {clip.words.map((w) => {
               const effTime = currentTime - offset;
               const isNow = effTime >= w.start && effTime <= w.end;
@@ -502,6 +582,8 @@ export const TranscriberPanel: React.FC<TranscriberPanelProps> = ({
               );
             })}
           </div>
+            </>
+          )}
         </div>
       )}
     </div>

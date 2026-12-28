@@ -77,6 +77,7 @@ interface StudioProps {
   onOpenExport: () => void;
   onRenderClipNow?: (clipId: string) => void;
   onOpenInstall: () => void;
+  onOpenServer?: () => void;
   onDurationDetected?: (duration: number) => void;
   platform: PlatformInfo;
   toast: (msg: string) => void;
@@ -103,6 +104,7 @@ export const Studio: React.FC<StudioProps> = ({
   onOpenExport,
   onRenderClipNow,
   onOpenInstall,
+  onOpenServer,
   onDurationDetected,
   platform,
   toast,
@@ -955,6 +957,7 @@ export const Studio: React.FC<StudioProps> = ({
       onSeek={handleSeek}
       onToggleMic={handleMicTranscribe}
       onOpenSrtPicker={() => srtInputRef.current?.click()}
+      onOpenServer={onOpenServer}
       toast={toast}
     />
   );

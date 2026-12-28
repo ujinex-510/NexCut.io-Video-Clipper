@@ -525,6 +525,7 @@ export function App() {
           }}
           onRenderClipNow={handleRenderClipNow}
           onOpenInstall={() => setInstallOpen(true)}
+          onOpenServer={() => setServerOpen(true)}
           onDurationDetected={handleDurationDetected}
           platform={platform}
           toast={showToast}

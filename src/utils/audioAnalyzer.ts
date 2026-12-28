@@ -90,13 +90,6 @@ const HOOK_TEMPLATES = [
   'STOP DOING THIS MISTAKE',
 ];
 
-const SCRIPT_TEMPLATES = [
-  'Here is the exact moment that flips the entire conversation. Notice the energy spike right here — add bold animated captions and watch retention soar.',
-  'Most viewers scroll right past boring intros. Lead straight into this punchy takeaway, frame your subject tight, and lock eyes on every power word.',
-  'Click any word in the Captions tab to edit, highlight, or drop live microphone transcripts straight onto this vertical reel clip.',
-  'Peak audio intensity detected on this segment. Perfect pacing for Instagram Reels, YouTube Shorts, and TikTok feeds on Android and Windows.',
-];
-
 /**
  * Slices a source video into ranked vertical reel clip candidates using real waveform energy spikes!
  */
@@ -160,7 +153,6 @@ export function autoSliceClips(
     if (tags.length === 0) tags.push('Clean Cut');
 
     const hookText = HOOK_TEMPLATES[idx % HOOK_TEMPLATES.length];
-    const script = SCRIPT_TEMPLATES[idx % SCRIPT_TEMPLATES.length];
 
     return {
       id: `clip-${Date.now()}-${idx}`,
@@ -176,7 +168,8 @@ export function autoSliceClips(
         seg.peak > 0.78
           ? 'Strong audio peak detected — ideal for kinetic bounce captions.'
           : 'Balanced cadence with clean start/end boundaries for vertical feeds.',
-      words: createWordsForRange(script, seg.start, seg.end),
+      // Keep real clips clean (no dummy placeholder caption text!)
+      words: [],
       selectedForExport: idx < 3,
       description: `${sourceTitle} — Highlight #${idx + 1}. Crafted with NexCut.io vertical reframing & animated captions.`,
       hashtags: ['#reels', '#shorts', '#tiktok', `#${cleanTag}`, '#nexcutio', '#viral'],
