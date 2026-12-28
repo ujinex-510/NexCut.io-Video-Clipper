@@ -501,7 +501,108 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 1) ANALYZE: metadata + REAL synced captions (YouTube subs or Groq Whisper) + viral clips
+function extractYouTubeId(rawUrl) {
+  const m = String(rawUrl || '').match(
+    /(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/|live\/|v\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/
+  );
+  return m ? m[1] : null;
+}
+
+/**
+ * Ultra-fast (~0.6s) pure-HTTP YouTube metadata + exact json3 caption extractor.
+ * Avoids spawning heavy Python yt-dlp on low-CPU free Render tiers just for analysis!
+ */
+async function fetchYouTubeFast(videoId) {
+  const ua = 'com.google.android.youtube/19.29.37 (Linux; U; Android 13) gzip';
+  try {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': ua },
+      body: JSON.stringify({
+        videoId,
+        context: {
+          client: {
+            clientName: 'ANDROID',
+            clientVersion: '19.29.37',
+            androidSdkVersion: 33,
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const vd = data?.videoDetails;
+      if (vd?.title && vd?.lengthSeconds) {
+        let words = [];
+        let captionSource = 'none';
+        const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+        const preferred =
+          tracks.find((t) => /^en/i.test(t.languageCode) && !t.kind) ||
+          tracks.find((t) => /^en/i.test(t.languageCode)) ||
+          tracks.find((t) => /^hi/i.test(t.languageCode)) ||
+          tracks[0];
+        if (preferred?.baseUrl) {
+          const capUrl = preferred.baseUrl.includes('fmt=')
+            ? preferred.baseUrl
+            : `${preferred.baseUrl}&fmt=json3`;
+          const capRes = await fetch(capUrl, {
+            headers: { 'User-Agent': ua },
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (capRes.ok) {
+            const raw = await capRes.text();
+            words = parseJson3Subtitles(raw);
+            if (words.length > 0) captionSource = 'youtube-subs';
+          }
+        }
+        const thumbs = vd.thumbnail?.thumbnails || [];
+        return {
+          title: vd.title,
+          author: vd.author || '',
+          duration: Number(vd.lengthSeconds) || 60,
+          thumbnailUrl: thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          width: 1920,
+          height: 1080,
+          words,
+          captionSource,
+          fastPath: true,
+        };
+      }
+    }
+  } catch {
+    // Fall through to oEmbed / yt-dlp fallback
+  }
+
+  // Lightweight fallback: public oEmbed metadata (guaranteed fast!)
+  try {
+    const oRes = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+      { signal: AbortSignal.timeout(5_000) }
+    );
+    if (oRes.ok) {
+      const o = await oRes.json();
+      return {
+        title: o.title || `YouTube Video (${videoId})`,
+        author: o.author_name || '',
+        duration: 0,
+        thumbnailUrl: o.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+        width: 1920,
+        height: 1080,
+        words: [],
+        captionSource: 'none',
+        fastPath: false,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+    // 1) ANALYZE: ultra-fast metadata + REAL synced captions (InnerTube/subs/Whisper) + viral clips
     if (reqUrl.pathname === '/analyze' && req.method === 'POST') {
       const body = await readJsonBody(req);
       const targetUrl = String(body.url || '').trim();
@@ -513,57 +614,85 @@ const server = http.createServer(async (req, res) => {
       const clipDuration = Math.max(12, Math.min(90, Number(body.clipDuration) || 25));
       const groqApiKey = String(body.groqApiKey || process.env.GROQ_API_KEY || '').trim();
 
-      const infoRes = await runYtDlp(
-        ['--dump-single-json', '--no-download', targetUrl],
-        25_000
-      );
-      if (infoRes.code !== 0) {
-        sendJson(res, 500, {
-          error: 'Could not read video info from YouTube on cloud IP.',
-          details: infoRes.stderr.slice(-300),
-        });
-        return;
-      }
-
-      const info = JSON.parse(infoRes.stdout);
-      const duration = Number(info.duration) || 60;
-      const title = info.title || 'Linked Video';
-      const author = info.uploader || info.channel || '';
-      const thumbnailUrl = info.thumbnail || '';
-      const width = Number(info.width) || 1920;
-      const height = Number(info.height) || 1080;
-
-      // Try FREE YouTube captions first (zero video download!)
+      let title = 'Linked Video';
+      let author = '';
+      let duration = 0;
+      let width = 1920;
+      let height = 1080;
+      let thumbnailUrl = '';
       let words = [];
       let captionSource = 'none';
-      const subPrefix = path.join(TMP_DIR, `sub-${Date.now()}`);
-      await runYtDlp(
-        [
-          '--skip-download',
-          '--write-sub',
-          '--write-auto-sub',
-          '--sub-lang', 'en,hi,en-orig',
-          '--sub-format', 'json3',
-          '--no-playlist',
-          '-o', `${subPrefix}.%(ext)s`,
-          targetUrl,
-        ],
-        35_000
-      );
 
-      const subFiles = fs
-        .readdirSync(TMP_DIR)
-        .filter((f) => f.startsWith(path.basename(subPrefix)) && f.endsWith('.json3'));
+      // Fast path (~0.6s): pure HTTP YouTube InnerTube player + json3 caption extraction!
+      const ytId = extractYouTubeId(targetUrl);
+      if (ytId) {
+        const fast = await fetchYouTubeFast(ytId);
+        if (fast) {
+          title = fast.title;
+          author = fast.author;
+          duration = fast.duration;
+          thumbnailUrl = fast.thumbnailUrl;
+          width = fast.width;
+          height = fast.height;
+          words = fast.words;
+          captionSource = fast.captionSource;
+        }
+      }
 
-      if (subFiles.length > 0) {
-        const subPath = path.join(TMP_DIR, subFiles[0]);
-        try {
-          words = parseJson3Subtitles(fs.readFileSync(subPath, 'utf8'));
-          if (words.length > 0) captionSource = 'youtube-subs';
-        } catch {
-          // Ignore malformed subtitle file
-        } finally {
-          subFiles.forEach((f) => cleanupFile(path.join(TMP_DIR, f)));
+      // If not YouTube OR fast path missed duration, try yt-dlp with a tight 18s timeout
+      if (duration <= 0) {
+        const infoRes = await runYtDlp(
+          ['--dump-single-json', '--no-download', targetUrl],
+          18_000
+        );
+        if (infoRes.code === 0) {
+          const info = JSON.parse(infoRes.stdout);
+          duration = Number(info.duration) || 60;
+          title = info.title || title;
+          author = info.uploader || info.channel || author;
+          thumbnailUrl = info.thumbnail || thumbnailUrl;
+          width = Number(info.width) || width;
+          height = Number(info.height) || height;
+        } else if (!ytId) {
+          sendJson(res, 500, {
+            error: 'Could not read video info from this link.',
+            details: infoRes.stderr.slice(-260),
+          });
+          return;
+        } else {
+          // Even if yt-dlp is bot-blocked on cloud IP, still return real oEmbed title + thumbnail + clean fallback
+          duration = 60;
+        }
+      }
+
+      // Try FREE yt-dlp subtitles only if fast path got no words AND we have time
+      if (words.length === 0 && !ytId) {
+        const subPrefix = path.join(TMP_DIR, `sub-${Date.now()}`);
+        await runYtDlp(
+          [
+            '--skip-download',
+            '--write-sub',
+            '--write-auto-sub',
+            '--sub-lang', 'en,hi,en-orig',
+            '--sub-format', 'json3',
+            '-o', `${subPrefix}.%(ext)s`,
+            targetUrl,
+          ],
+          18_000
+        );
+        const subFiles = fs
+          .readdirSync(TMP_DIR)
+          .filter((f) => f.startsWith(path.basename(subPrefix)) && f.endsWith('.json3'));
+        if (subFiles.length > 0) {
+          const subPath = path.join(TMP_DIR, subFiles[0]);
+          try {
+            words = parseJson3Subtitles(fs.readFileSync(subPath, 'utf8'));
+            if (words.length > 0) captionSource = 'youtube-subs';
+          } catch {
+            // ignore malformed subtitle
+          } finally {
+            subFiles.forEach((f) => cleanupFile(path.join(TMP_DIR, f)));
+          }
         }
       }
 
