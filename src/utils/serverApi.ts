@@ -6,7 +6,16 @@ const SERVER_URL_KEY = 'nexcut-link-engine-url-v1';
 export function getSavedServerUrl(): string {
   try {
     const saved = localStorage.getItem(SERVER_URL_KEY);
-    if (saved && saved.trim()) return saved.trim().replace(/\/+$/, '');
+    if (saved && saved.trim()) {
+      const clean = saved.trim().replace(/\/+$/, '');
+      // Auto-upgrade legacy localhost default on HTTPS deployments to the live cloud engine
+      const isRemotePage =
+        typeof window !== 'undefined' && window.location.protocol === 'https:';
+      if (isRemotePage && clean.startsWith('http://localhost')) {
+        return APP_CONFIG.companionServerUrl.replace(/\/+$/, '');
+      }
+      return clean;
+    }
   } catch {
     // ignore storage errors
   }

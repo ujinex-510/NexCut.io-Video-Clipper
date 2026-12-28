@@ -9,5 +9,5 @@ export const APP_CONFIG = {
   watermarkEnabled: false,
   defaultWatermarkText: '',
   proPaywallEnabled: false,
-  companionServerUrl: 'http://localhost:8787',
+  companionServerUrl: 'https://nexcut-link-engine.onrender.com',
 } as const;

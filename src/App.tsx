@@ -91,8 +91,8 @@ export function App() {
     };
     window.addEventListener('resize', handleResize);
     window.addEventListener('beforeinstallprompt', handleBeforeInstall);
-    // Silently check if a Link Engine backend (Render/HF/local) is connected
-    void checkServerHealth(undefined, 900).then((h) => {
+    // Silently check if the Link Engine backend (Render/HF/local) is awake
+    void checkServerHealth(undefined, 6000).then((h) => {
       if (h?.ok) setServerHealth(h);
     });
     return () => {
@@ -284,7 +284,7 @@ export function App() {
     try {
       // 1) Preferred low-data path: Connected Cloud/Local Link Engine (/analyze + /clip + /render)
       const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
-      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 900);
+      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 6000);
       if (liveHealth?.ok && !parsed.isDirectMedia) {
         setServerHealth(liveHealth);
         setImportStatus('AI analyzing link & fetching synced captions (zero big download)...');

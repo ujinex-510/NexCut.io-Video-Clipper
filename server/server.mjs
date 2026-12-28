@@ -426,13 +426,16 @@ const server = http.createServer(async (req, res) => {
   try {
     if (reqUrl.pathname === '/health') {
       const [yt, ff] = await Promise.all([
-        runCmd('yt-dlp', ['--version'], 5000),
-        runCmd('ffmpeg', ['-version'], 5000),
+        runCmd('/usr/local/bin/yt-dlp', ['--version'], 15000).then((r) =>
+          r.code === 0 ? r : runCmd('yt-dlp', ['--version'], 15000)
+        ),
+        runCmd('ffmpeg', ['-version'], 15000),
       ]);
       sendJson(res, 200, {
         ok: yt.code === 0 && ff.code === 0,
         service: 'nexcut-link-engine',
         ytdlp: yt.code === 0,
+        ytdlpVersion: yt.code === 0 ? yt.stdout.trim() : null,
         ffmpeg: ff.code === 0,
         serverWhisper: Boolean(process.env.GROQ_API_KEY),
       });
