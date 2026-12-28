@@ -22,7 +22,7 @@ import {
   triggerTextDownload,
 } from '../utils/captions';
 import { formatTimeShort } from '../utils/audioAnalyzer';
-import { renderFinalMp4OnServer } from '../utils/serverApi';
+import { getSavedServerUrl, renderFinalMp4OnServer } from '../utils/serverApi';
 
 interface ExportModalProps {
   open: boolean;
@@ -173,18 +173,42 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   ): Promise<ExportResult> => {
     // Fast low-data path: render final MP4 with burned-in synced captions + audible AAC audio on Link Engine server!
     if (source.serverPoweredUrl && source.remoteUrl) {
-      setStatusText(
-        `Cloud cutting ${clipIdx + 1}/${totalClips}: ${clip.title} (burning synced captions + AAC audio)...`
-      );
+      const targetServer = getSavedServerUrl() || source.serverPoweredUrl;
+      const startedMs = performance.now();
+      const abortCtrl = new AbortController();
+      const tick = window.setInterval(() => {
+        if (cancelRef.current) {
+          abortCtrl.abort();
+          return;
+        }
+        const elapsed = Math.floor((performance.now() - startedMs) / 1000);
+        // Smooth progress pulse from 25% -> 92% while ffmpeg encodes on server
+        const frac = Math.min(0.92, 0.25 + (1 - Math.exp(-elapsed / 12)) * 0.67);
+        setProgress(Math.round(((clipIdx + frac) / totalClips) * 100));
+        setStatusText(
+          elapsed < 6
+            ? `Downloading clip ${clipIdx + 1}/${totalClips}… (${elapsed}s)`
+            : `Burning synced captions + AAC audio ${clipIdx + 1}/${totalClips}… (${elapsed}s)`
+        );
+      }, 500);
+
+      setStatusText(`Downloading clip ${clipIdx + 1}/${totalClips}: ${clip.title}…`);
       setProgress(Math.round(((clipIdx + 0.25) / totalClips) * 100));
-      const blob = await renderFinalMp4OnServer(
-        source.serverPoweredUrl,
-        source.remoteUrl,
-        clip,
-        captions,
-        visual,
-        options.resolution
-      );
+      let blob: Blob;
+      try {
+        blob = await renderFinalMp4OnServer(
+          targetServer,
+          source.remoteUrl,
+          clip,
+          captions,
+          visual,
+          options.resolution,
+          120_000,
+          abortCtrl.signal
+        );
+      } finally {
+        window.clearInterval(tick);
+      }
       const url = URL.createObjectURL(blob);
       const slug =
         clip.title

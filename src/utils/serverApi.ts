@@ -128,34 +128,56 @@ export async function renderFinalMp4OnServer(
   clip: ReelClip,
   captions: CaptionSettings,
   visual: VisualSettings,
-  quality: '720p' | '1080p'
+  quality: '720p' | '1080p',
+  timeoutMs = 120_000,
+  externalSignal?: AbortSignal
 ): Promise<Blob> {
   const base = serverUrl.replace(/\/+$/, '');
-  const res = await fetch(`${base}/render`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      url: videoUrl,
-      start: clip.start,
-      end: clip.end,
-      ratio: visual.aspectRatio,
-      crop: visual.cropMode === 'blur-fill' ? 'blur-fill' : 'cover',
-      quality,
-      burnCaptions: captions.enabled,
-      words: clip.words,
-      fontSize: captions.fontSize,
-      positionY: captions.positionY,
-      primaryColor: captions.primaryColor,
-      activeColor: captions.activeColor,
-      uppercase: captions.uppercase,
-      wordsPerLine: captions.wordsPerLine,
-      hookText: clip.hookText,
-      showHook: visual.showHookBanner,
-    }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err?.error || `Server render failed (${res.status})`);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  try {
+    const res = await fetch(`${base}/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        url: videoUrl,
+        start: clip.start,
+        end: clip.end,
+        ratio: visual.aspectRatio,
+        crop: visual.cropMode === 'blur-fill' ? 'blur-fill' : 'cover',
+        quality,
+        burnCaptions: captions.enabled,
+        words: clip.words,
+        fontSize: captions.fontSize,
+        positionY: captions.positionY,
+        primaryColor: captions.primaryColor,
+        activeColor: captions.activeColor,
+        uppercase: captions.uppercase,
+        wordsPerLine: captions.wordsPerLine,
+        hookText: clip.hookText,
+        showHook: visual.showHookBanner,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err?.error || `Server render failed (${res.status})`);
+    }
+    return await res.blob();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(
+        externalSignal?.aborted
+          ? 'Render stopped by user.'
+          : 'Render timed out. Make sure your Home IP Link Engine is connected (Link Live dot).'
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
-  return await res.blob();
 }
