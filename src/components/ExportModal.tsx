@@ -22,7 +22,11 @@ import {
   triggerTextDownload,
 } from '../utils/captions';
 import { formatTimeShort } from '../utils/audioAnalyzer';
-import { getSavedServerUrl, renderFinalMp4OnServer } from '../utils/serverApi';
+import {
+  checkServerHealth,
+  getSavedServerUrl,
+  renderFinalMp4OnServer,
+} from '../utils/serverApi';
 
 interface ExportModalProps {
   open: boolean;
@@ -171,9 +175,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     clipIdx: number,
     totalClips: number
   ): Promise<ExportResult> => {
-    // Fast low-data path: render final MP4 with burned-in synced captions + audible AAC audio on Link Engine server!
-    if (source.serverPoweredUrl && source.remoteUrl) {
-      const targetServer = getSavedServerUrl() || source.serverPoweredUrl;
+    // For ANY external video link (YouTube/Shorts/TikTok/IG/Vimeo), ALWAYS use the live Link Engine /render
+    // (real H.264 9:16 MP4 + audible AAC audio + burned-in synced pop-bounce captions)!
+    // Never fall into the browser canvas fallback for YouTube links (which produces "Loading real video frames...").
+    const isExternalLink = Boolean(
+      source.remoteUrl && (source.kind === 'youtube' || source.serverPoweredUrl || source.corsRestricted)
+    );
+    if (isExternalLink && source.remoteUrl) {
+      const targetServer = source.serverPoweredUrl || getSavedServerUrl();
+      setStatusText(`Connecting to Link Engine for clip ${clipIdx + 1}/${totalClips}…`);
+      const health = await checkServerHealth(targetServer, 5000);
+      if (!health?.ok) {
+        throw new Error(
+          `Link Engine (${targetServer}) is offline. Open "Link Engine" in the header and connect your active server URL to download real video + audio + synced captions.`
+        );
+      }
       const startedMs = performance.now();
       const abortCtrl = new AbortController();
       const tick = window.setInterval(() => {
@@ -182,28 +198,28 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           return;
         }
         const elapsed = Math.floor((performance.now() - startedMs) / 1000);
-        // Smooth progress pulse from 25% -> 92% while ffmpeg encodes on server
-        const frac = Math.min(0.92, 0.25 + (1 - Math.exp(-elapsed / 12)) * 0.67);
+        // Smooth progress pulse from 20% -> 92% while yt-dlp + ffmpeg encode on server
+        const frac = Math.min(0.92, 0.2 + (1 - Math.exp(-elapsed / 12)) * 0.72);
         setProgress(Math.round(((clipIdx + frac) / totalClips) * 100));
         setStatusText(
-          elapsed < 6
-            ? `Downloading clip ${clipIdx + 1}/${totalClips}… (${elapsed}s)`
+          elapsed < 5
+            ? `Fetching real clip ${clipIdx + 1}/${totalClips}… (${elapsed}s)`
             : `Burning synced captions + AAC audio ${clipIdx + 1}/${totalClips}… (${elapsed}s)`
         );
       }, 500);
 
-      setStatusText(`Downloading clip ${clipIdx + 1}/${totalClips}: ${clip.title}…`);
-      setProgress(Math.round(((clipIdx + 0.25) / totalClips) * 100));
+      setStatusText(`Fetching real clip ${clipIdx + 1}/${totalClips}: ${clip.title}…`);
+      setProgress(Math.round(((clipIdx + 0.2) / totalClips) * 100));
       let blob: Blob;
       try {
         blob = await renderFinalMp4OnServer(
-          targetServer,
+          health.url,
           source.remoteUrl,
           clip,
           captions,
           visual,
           options.resolution,
-          120_000,
+          150_000,
           abortCtrl.signal
         );
       } finally {

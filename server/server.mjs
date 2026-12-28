@@ -1132,9 +1132,23 @@ async function fetchYouTubeFast(videoId) {
         const clipLen = Math.max(2, Math.min(180, end - start));
         let vf = buildFilterGraph(w, h, crop);
 
-        if (body.burnCaptions !== false && Array.isArray(body.words) && body.words.length > 0) {
+        // If user clicked Render before generating captions, auto-fetch REAL captions right here!
+        let renderWords = Array.isArray(body.words) ? body.words : [];
+        if (body.burnCaptions !== false && renderWords.length === 0) {
+          const ytId = extractYouTubeId(targetUrl);
+          if (ytId) {
+            const fast = await fetchYouTubeFast(ytId);
+            if (fast?.words?.length) renderWords = fast.words;
+          }
+          if (renderWords.length === 0 && process.env.GROQ_API_KEY) {
+            const wArr = await transcribeViaGroqAudio(targetUrl, process.env.GROQ_API_KEY, end);
+            if (wArr.length > 0) renderWords = wArr;
+          }
+        }
+
+        if (body.burnCaptions !== false && renderWords.length > 0) {
           const assContent = buildAssFile({
-            words: body.words,
+            words: renderWords,
             clipStart: start,
             clipEnd: end,
             w,
