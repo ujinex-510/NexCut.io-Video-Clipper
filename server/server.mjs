@@ -47,8 +47,7 @@ function getCommonYtDlpArgs() {
     '--no-playlist',
     '--no-check-certificates',
     '--geo-bypass',
-    '--extractor-args', 'youtube:player_client=android,ios,web_safari',
-    '--user-agent', 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+    '--js-runtimes', 'node',
   ];
   if (fs.existsSync(COOKIES_PATH)) {
     args.push('--cookies', COOKIES_PATH);
@@ -554,18 +553,18 @@ async function downloadClipSegment(url, start, end, outRawFile) {
   const s = Math.max(0, Math.floor(start));
   const e = Math.max(s + 2, Math.ceil(end));
   const args = [
-    '-f', 'bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best',
+    '-f', 'bv*[height<=1080]+ba/b',
     '--download-sections', `*${s}-${e}`,
-    '--force-keyframes-at-cuts',
     '--merge-output-format', 'mp4',
+    '--force-overwrites',
     '-o', outRawFile,
     url,
   ];
   const dl = await runYtDlp(args, 150_000);
   if (dl.code === 0 && fs.existsSync(outRawFile)) return true;
-  // Retry without force-keyframes if remote server refuses range cutting
+  // Fallback: download best MP4 cleanly (handles older/short videos where range-seek fails)
   const fallback = await runYtDlp(
-    ['-f', 'best[ext=mp4][height<=720]/best', '--merge-output-format', 'mp4', '-o', outRawFile, url],
+    ['-f', 'bv*[height<=720]+ba/b', '--merge-output-format', 'mp4', '--force-overwrites', '-o', outRawFile, url],
     180_000
   );
   return fallback.code === 0 && fs.existsSync(outRawFile);
