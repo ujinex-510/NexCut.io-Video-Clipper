@@ -1,8 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ArrowRight,
   Captions,
-  Cloud,
   Crown,
   Download,
   Film,
@@ -13,22 +12,18 @@ import {
   Palette,
   Play,
   Scissors,
-  Smartphone,
   Sparkles,
   UploadCloud,
   User,
+  Volume2,
+  VolumeX,
   Wand2,
-  Zap,
 } from 'lucide-react';
 import {
-  CaptionAnimationId,
-  CaptionStyleId,
   PlatformInfo,
   ThemePaletteId,
 } from '../types';
 import {
-  CAPTION_ANIMATIONS,
-  CAPTION_STYLES,
   DEMO_PROJECTS,
   THEME_PALETTES,
 } from '../data/presets';
@@ -54,8 +49,6 @@ interface LandingHeroProps {
   platform: PlatformInfo;
 }
 
-const SAMPLE_WORDS = ['MAKE', 'EVERY', 'CLIP', 'VIRAL', 'FAST'];
-
 export const LandingHero: React.FC<LandingHeroProps> = ({
   theme,
   onThemeChange,
@@ -73,25 +66,14 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
   serverConnected,
   isImporting,
   importStatus,
-  platform,
 }) => {
   const [urlInput, setUrlInput] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [urlError, setUrlError] = useState<string | null>(null);
-  const [previewStyleId, setPreviewStyleId] = useState<CaptionStyleId>('aurora');
-  const [previewAnimId, setPreviewAnimId] = useState<CaptionAnimationId>('pop');
-  const [activeWordIdx, setActiveWordIdx] = useState(0);
+  const [demoMuted, setDemoMuted] = useState(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setActiveWordIdx((i) => (i + 1) % SAMPLE_WORDS.length);
-    }, 620);
-    return () => window.clearInterval(id);
-  }, []);
-
   const parsedPreview = urlInput.trim() ? parseVideoUrl(urlInput) : null;
-  const activeStyle = CAPTION_STYLES.find((s) => s.id === previewStyleId) ?? CAPTION_STYLES[1];
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -99,7 +81,7 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
     if (!file.type.startsWith('video/') && !file.type.startsWith('audio/')) {
-      setUrlError('Please drop a video file (MP4, WebM, MOV, MKV).');
+      setUrlError('Please drop a video file (MP4 or MOV).');
       return;
     }
     setUrlError(null);
@@ -110,57 +92,11 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
     e.preventDefault();
     const parsed = parseVideoUrl(urlInput);
     if (!parsed.valid) {
-      setUrlError('Enter a valid YouTube, Vimeo, TikTok, Instagram, or direct video link.');
+      setUrlError('Please paste a valid YouTube or video link.');
       return;
     }
     setUrlError(null);
     await onImportUrl(urlInput);
-  };
-
-  const getWordAnimStyle = (idx: number): React.CSSProperties => {
-    const isActive = idx === activeWordIdx;
-    switch (previewAnimId) {
-      case 'pop':
-        return {
-          transform: isActive ? 'scale(1.18) translateY(-4px)' : 'scale(1)',
-          transition: 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)',
-        };
-      case 'zoom-slam':
-        return {
-          transform: isActive ? 'scale(1.26)' : 'scale(0.92)',
-          opacity: isActive ? 1 : 0.65,
-          transition: 'all 0.2s ease-out',
-        };
-      case 'slide-up':
-        return {
-          transform: isActive ? 'translateY(-6px)' : 'translateY(2px)',
-          opacity: isActive ? 1 : 0.72,
-          transition: 'all 0.28s ease-out',
-        };
-      case 'wave':
-        return {
-          transform: `translateY(${Math.sin((activeWordIdx + idx) * 1.1) * 7}px)`,
-          transition: 'transform 0.35s ease-in-out',
-        };
-      case 'glow-pulse':
-        return {
-          transform: isActive ? 'scale(1.1)' : 'scale(1)',
-          filter: isActive ? `drop-shadow(0 0 18px ${activeStyle.activeColor})` : 'none',
-          transition: 'all 0.22s ease',
-        };
-      case 'fade':
-        return {
-          opacity: isActive ? 1 : 0.4,
-          transition: 'opacity 0.25s ease',
-        };
-      case 'karaoke':
-      case 'typewriter':
-      default:
-        return {
-          transform: isActive ? 'scale(1.06)' : 'scale(1)',
-          transition: 'all 0.2s ease',
-        };
-    }
   };
 
   return (
@@ -213,15 +149,15 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onOpenGallery}
-              className="rounded-full border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-2.5 sm:px-3 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition"
-              title="Open saved Project Gallery"
+              className="rounded-full border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-3 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition"
+              title="Saved reels"
             >
               <Film className="h-3.5 w-3.5 text-cyan-300" />
-              <span className="hidden md:inline">Gallery</span>
+              <span className="hidden sm:inline">Gallery</span>
               {galleryCount > 0 && (
                 <span className="rounded-full bg-cyan-500/25 px-1.5 py-0 text-[10px] font-mono text-cyan-200">
                   {galleryCount}
@@ -232,64 +168,31 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
             <button
               type="button"
               onClick={onOpenPricing}
-              className="hidden sm:inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-200 transition"
-              title="Plans & Credits"
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-200 transition"
+              title="Plans & free credits"
             >
               <Crown className="h-3.5 w-3.5 text-amber-300" />
-              <span className="hidden lg:inline">Plans</span>
+              <span>Plans</span>
               <span className="font-mono text-[10px] text-amber-100">{creditsRemaining}m</span>
             </button>
 
             <button
               type="button"
-              onClick={onOpenServer}
-              className={`rounded-full border px-2.5 sm:px-3 py-2 text-xs font-semibold inline-flex items-center gap-1.5 transition ${
-                serverConnected
-                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-                  : 'border-white/15 bg-white/[0.06] text-white/80 hover:bg-white/[0.12]'
-              }`}
-              title="Link Engine status"
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  serverConnected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400/80'
-                }`}
-              />
-              <Cloud className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">{serverConnected ? 'Link Live' : 'Link Engine'}</span>
-            </button>
-
-            <button
-              type="button"
               onClick={onOpenAuth}
-              className="rounded-full border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-2.5 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition"
+              className="rounded-full border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] p-2 text-xs font-semibold text-white inline-flex items-center justify-center transition"
               title={accountName}
+              aria-label="Profile"
             >
               <User className="h-3.5 w-3.5 text-pink-300" />
             </button>
 
             <button
               type="button"
-              onClick={onOpenInstall}
-              className="hidden sm:inline-flex rounded-full border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-3 py-2 text-xs font-semibold text-white items-center gap-1.5 transition"
-              title="Install App on Android & Windows"
-            >
-              {platform.isAndroid ? (
-                <Smartphone className="h-3.5 w-3.5 text-cyan-300" />
-              ) : (
-                <Monitor className="h-3.5 w-3.5 text-pink-300" />
-              )}
-              <span className="hidden lg:inline">App</span>
-            </button>
-
-            <button
-              type="button"
               onClick={() => onOpenDemo(DEMO_PROJECTS[0].id)}
-              className="nx-gradient-btn rounded-full px-3.5 sm:px-4 py-2 text-xs font-extrabold text-white inline-flex items-center gap-1.5"
+              className="nx-gradient-btn rounded-full px-4 py-2 text-xs font-extrabold text-white inline-flex items-center gap-1.5"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
-              <span className="hidden sm:inline">Open Studio</span>
-              <span className="sm:hidden">Studio</span>
+              <span>Try Demo</span>
             </button>
           </div>
         </div>
@@ -308,19 +211,16 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
               <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] font-mono uppercase tracking-[0.14em] text-cyan-200">
                 Android & Windows
               </span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-pink-400/25 bg-pink-500/10 px-3 py-1 text-[11px] font-mono text-pink-200">
-                <Zap className="h-3 w-3" /> 10 Styles · 8 Animations
-              </span>
             </div>
 
-            <h1 className="font-display text-4xl sm:text-6xl xl:text-[4.25rem] font-extrabold leading-[1.03] tracking-tight text-white">
-              Slice Long Videos Into{' '}
-              <span className="nx-gradient-text">Viral Vertical Reels</span>
+            <h1 className="font-display text-4xl sm:text-6xl xl:text-[4.25rem] font-extrabold leading-[1.04] tracking-tight text-white">
+              Turn Long Videos Into{' '}
+              <span className="nx-gradient-text">Viral Reels</span>
             </h1>
 
-            <p className="max-w-2xl text-base sm:text-lg text-white/70 leading-relaxed">
-              Drop any video file or paste a YouTube link. NexCut.io auto-slices your highest-energy hooks into{' '}
-              <strong className="text-white">9:16 Reels, Shorts & TikToks</strong> with animated word-by-word captions, waveforms, reframing, and instant export.
+            <p className="max-w-xl text-base sm:text-lg text-white/70 leading-relaxed">
+              Paste any YouTube link or upload a video. Get ready-to-post{' '}
+              <strong className="text-white">9:16 clips with synced captions</strong> in seconds.
             </p>
 
             {/* Mobile Mood Switcher */}
@@ -365,7 +265,7 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
                       setUrlInput(e.target.value);
                       if (urlError) setUrlError(null);
                     }}
-                    placeholder="Paste YouTube, Shorts, Vimeo, TikTok or MP4 link..."
+                    placeholder="Paste YouTube link here..."
                     className="w-full rounded-2xl border border-white/12 bg-black/45 py-3.5 pl-10 pr-24 text-sm text-white placeholder:text-white/40 outline-none focus:border-cyan-400/70 focus:ring-2 focus:ring-cyan-400/20 transition"
                   />
                   {parsedPreview?.valid && (
@@ -435,10 +335,10 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
                 </span>
                 <div>
                   <div className="font-bold text-sm sm:text-base text-white">
-                    {isDragging ? 'Drop your video to slice!' : 'Drag & drop video file or tap to browse'}
+                    {isDragging ? 'Drop your video here!' : 'Upload a video file'}
                   </div>
                   <div className="text-xs text-white/50 mt-0.5">
-                    MP4, WebM, MOV, MKV · Real waveform energy detection & local browser export
+                    MP4 or MOV · Fast & easy
                   </div>
                 </div>
               </button>
@@ -447,9 +347,9 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
             {/* Supported Platform Chips */}
             <div className="flex flex-wrap items-center gap-2 text-xs text-white/55">
               <span className="font-mono uppercase text-[10px] tracking-widest text-white/40 mr-1">
-                Works with
+                Supports
               </span>
-              {['YouTube', 'Shorts', 'TikTok', 'Reels', 'Vimeo', 'Twitch', 'Loom', 'MP4/MOV'].map((p) => (
+              {['YouTube', 'Shorts', 'TikTok', 'Reels', 'MP4 / MOV'].map((p) => (
                 <span
                   key={p}
                   className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-white/75"
@@ -460,9 +360,9 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
             </div>
           </div>
 
-          {/* Right Column: LIVE Interactive 9:16 Caption Style & Animation Playground */}
+          {/* Right Column: Real Exported 9:16 Demo Reel Playing Live */}
           <div className="lg:col-span-5 flex flex-col items-center">
-            <div className="relative w-full max-w-[330px]">
+            <div className="relative w-full max-w-[320px]">
               {/* Halo aura behind floating phone */}
               <div
                 className="absolute -inset-6 rounded-[3rem] opacity-55 blur-3xl animate-pulse-glow pointer-events-none"
@@ -473,152 +373,73 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
 
               {/* Floating Phone Frame */}
               <div className="relative rounded-[2.6rem] border border-white/20 bg-[#07070f] p-2.5 shadow-[0_30px_90px_-15px_rgba(0,0,0,0.9)] animate-float-slow">
-                <div className="relative aspect-[9/16] w-full overflow-hidden rounded-[2rem] bg-obsidian">
-                  {/* Dynamic Animated Reel Background */}
-                  <div
-                    className="absolute inset-0"
-                    style={{
-                      background:
-                        'radial-gradient(circle at 30% 25%, color-mix(in srgb, var(--nx-c1) 65%, transparent), transparent 55%), radial-gradient(circle at 75% 40%, color-mix(in srgb, var(--nx-c3) 55%, transparent), transparent 55%), linear-gradient(180deg, #100824 0%, #05050b 100%)',
-                    }}
+                <div className="relative aspect-[9/16] w-full overflow-hidden rounded-[2rem] bg-black">
+                  {/* Real Rendered 9:16 Demo Video */}
+                  <video
+                    src="./demo-reel.mp4"
+                    autoPlay
+                    loop
+                    muted={demoMuted}
+                    playsInline
+                    preload="auto"
+                    className="h-full w-full object-cover"
                   />
+
+                  {/* Subtle top/bottom vignette for readable controls */}
+                  <div className="pointer-events-none absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/65 to-transparent" />
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/65 to-transparent" />
+
                   {/* Dynamic Island */}
-                  <div className="absolute top-3 left-1/2 -translate-x-1/2 h-5 w-20 rounded-full bg-black/85 border border-white/10" />
+                  <div className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 h-4 w-16 rounded-full bg-black/85 border border-white/10" />
 
-                  {/* Viral Score Pill */}
-                  <div className="absolute top-12 left-3.5 inline-flex items-center gap-1 rounded-full bg-black/55 backdrop-blur-md border border-white/15 px-2.5 py-1 text-[10px] font-mono font-bold text-lime-300">
-                    <Flame className="h-3 w-3 text-amber-400" /> 98 VIRAL
-                  </div>
-                  <div className="absolute top-12 right-3.5 rounded-full bg-black/55 backdrop-blur-md border border-white/15 px-2 py-1 text-[10px] font-mono text-white/80">
-                    9:16
+                  {/* Real Output Badge (flanks Dynamic Island, clear of video hook bar) */}
+                  <div className="pointer-events-none absolute top-2 left-2.5 inline-flex items-center gap-1 rounded-full bg-black/60 backdrop-blur-md border border-white/15 px-2 py-0.5 text-[9px] font-mono font-bold text-emerald-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    DEMO
                   </div>
 
-                  {/* Stylized Speaker Graphic */}
-                  <div className="absolute inset-x-0 top-[24%] flex flex-col items-center">
-                    <div className="relative flex h-28 w-28 items-center justify-center rounded-full bg-gradient-to-br from-white/15 to-white/5 ring-2 ring-white/20 shadow-[0_0_50px_rgba(255,46,147,0.45)]">
-                      <div className="h-10 w-10 -translate-y-4 rounded-full bg-black/75 border border-white/40" />
-                      <div className="absolute bottom-3 h-10 w-16 rounded-t-full bg-black/75 border-t border-x border-white/40" />
-                    </div>
-                    {/* Animated Audio Waveform */}
-                    <div className="mt-5 flex items-center gap-1 h-6">
-                      {[0.4, 0.85, 0.6, 1, 0.5, 0.9, 0.7, 0.45, 0.95, 0.65, 0.8].map((h, idx) => (
-                        <span
-                          key={idx}
-                          className="w-1 rounded-full"
-                          style={{
-                            height: `${h * 22}px`,
-                            background: 'linear-gradient(180deg, var(--nx-c1), var(--nx-c3))',
-                            animation: `waveBar ${0.7 + (idx % 4) * 0.16}s ease-in-out infinite`,
-                            animationDelay: `${idx * 0.06}s`,
-                          }}
-                        />
-                      ))}
-                    </div>
-                  </div>
+                  {/* Tap-to-Unmute Sound Button */}
+                  <button
+                    type="button"
+                    onClick={() => setDemoMuted((m) => !m)}
+                    aria-label={demoMuted ? 'Unmute demo video' : 'Mute demo video'}
+                    className="absolute top-2 right-2.5 inline-flex items-center gap-1 rounded-full bg-black/65 hover:bg-black/85 backdrop-blur-md border border-white/20 px-2 py-0.5 text-[9px] font-semibold text-white transition"
+                  >
+                    {demoMuted ? (
+                      <>
+                        <VolumeX className="h-3 w-3 text-amber-300" />
+                        <span>Sound</span>
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="h-3 w-3 text-emerald-300" />
+                        <span>On</span>
+                      </>
+                    )}
+                  </button>
 
-                  {/* Live Animated Caption Preview Inside Phone */}
-                  <div className="absolute inset-x-3 bottom-[20%] flex flex-col items-center text-center">
-                    <div
-                      className={`flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-3 py-2 rounded-2xl ${
-                        activeStyle.bgColor ? 'backdrop-blur-md border border-white/15' : ''
-                      }`}
-                      style={{ backgroundColor: activeStyle.bgColor }}
-                    >
-                      {SAMPLE_WORDS.slice(0, 4).map((w, idx) => {
-                        const isActive = idx === activeWordIdx % 4;
-                        return (
-                          <span
-                            key={w}
-                            style={{
-                              fontFamily: activeStyle.fontFamily,
-                              fontWeight: activeStyle.fontWeight,
-                              color:
-                                activeStyle.id === 'highlighter' && isActive
-                                  ? '#050509'
-                                  : isActive
-                                  ? activeStyle.activeColor
-                                  : activeStyle.primaryColor,
-                              backgroundColor:
-                                activeStyle.id === 'highlighter' && isActive
-                                  ? activeStyle.accentColor
-                                  : 'transparent',
-                              padding: activeStyle.id === 'highlighter' && isActive ? '0 6px' : 0,
-                              borderRadius: activeStyle.id === 'highlighter' && isActive ? '6px' : 0,
-                              WebkitTextStroke:
-                                activeStyle.strokeWidth > 0 && activeStyle.id !== 'highlighter'
-                                  ? '1px rgba(0,0,0,0.85)'
-                                  : undefined,
-                              textShadow: isActive
-                                ? `0 0 18px ${activeStyle.shadowColor ?? 'rgba(0,0,0,0.8)'}`
-                                : '0 2px 8px rgba(0,0,0,0.8)',
-                              fontSize: '1.22rem',
-                              lineHeight: 1.15,
-                              ...getWordAnimStyle(idx),
-                            }}
-                          >
-                            {w}
-                          </span>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Bottom Progress (Watermark-Free!) */}
-                  <div className="absolute bottom-3.5 inset-x-4 text-center">
-                    <span className="inline-block rounded-full bg-black/45 border border-white/10 px-2.5 py-0.5 text-[9px] font-mono text-emerald-300">
-                      NO WATERMARK
+                  {/* Bottom Watermark-Free Pill */}
+                  <div className="pointer-events-none absolute bottom-3 inset-x-4 text-center">
+                    <span className="inline-block rounded-full bg-black/55 backdrop-blur-md border border-white/15 px-2.5 py-0.5 text-[9px] font-mono text-emerald-300">
+                      9:16 · NO WATERMARK
                     </span>
-                  </div>
-                  <div className="absolute bottom-0 inset-x-0 h-1.5 bg-white/15">
-                    <div
-                      className="h-full transition-all duration-500"
-                      style={{
-                        width: `${((activeWordIdx + 1) / SAMPLE_WORDS.length) * 100}%`,
-                        background: 'linear-gradient(90deg, var(--nx-c1), var(--nx-c2), var(--nx-c3))',
-                      }}
-                    />
                   </div>
                 </div>
               </div>
 
-              {/* Interactive Style & Animation Switcher Pills */}
-              <div className="mt-4 nx-glass rounded-2xl p-3 space-y-2.5">
-                <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-white/55">
-                  <span>Try Caption Styles Live</span>
-                  <span className="text-cyan-300">{activeStyle.name}</span>
+              {/* Clean Single Action Bar Below Phone */}
+              <div className="mt-4 nx-glass rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-bold text-white">Real exported reel</div>
+                  <div className="text-[11px] text-white/55">Synced captions · HD audio</div>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {CAPTION_STYLES.slice(0, 6).map((st) => (
-                    <button
-                      key={st.id}
-                      type="button"
-                      onClick={() => setPreviewStyleId(st.id)}
-                      className={`rounded-full px-2.5 py-1 text-[10px] font-bold transition ${
-                        previewStyleId === st.id
-                          ? 'bg-white text-black shadow-lg'
-                          : 'bg-white/10 text-white/75 hover:bg-white/20'
-                      }`}
-                    >
-                      {st.name.split(' ')[0]}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {CAPTION_ANIMATIONS.slice(0, 5).map((an) => (
-                    <button
-                      key={an.id}
-                      type="button"
-                      onClick={() => setPreviewAnimId(an.id)}
-                      className={`rounded-full px-2.5 py-1 text-[10px] font-semibold transition border ${
-                        previewAnimId === an.id
-                          ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
-                          : 'border-white/10 bg-white/[0.04] text-white/65 hover:text-white'
-                      }`}
-                    >
-                      {an.icon} {an.name.split(' ')[0]}
-                    </button>
-                  ))}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenDemo(DEMO_PROJECTS[0].id)}
+                  className="rounded-full bg-white hover:bg-white/90 text-black px-3.5 py-1.5 text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0 transition"
+                >
+                  Try Studio <ArrowRight className="h-3 w-3" />
+                </button>
               </div>
             </div>
           </div>
@@ -632,11 +453,11 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
                 Try Without Uploading
               </span>
               <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-white mt-1">
-                Launch a Live Demo Studio Reel
+                Try a Demo Video
               </h2>
             </div>
             <span className="text-xs text-white/50">
-              Full waveform, slicing, captions & real video export included
+              Preview clips, captions, and audio in one click
             </span>
           </div>
 
@@ -683,38 +504,38 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
               {
                 icon: Scissors,
                 color: 'text-pink-400',
-                title: 'Smart Energy Peak Slicer',
-                desc: 'Reads real audio waveforms to spot high-energy viral moments and ranks each clip with a Viral Score, Hook Score, and Pacing Score.',
+                title: 'Auto Clip Finder',
+                desc: 'Automatically cuts long videos into short, engaging clips ready for Reels and Shorts.',
               },
               {
                 icon: Captions,
                 color: 'text-cyan-300',
-                title: '10 Caption Styles · 8 Animations',
-                desc: 'Hormozi Punch, Aurora Liquid, Neon Cyber, Glass Pill, Marker Box, Comic Pop — with Pop Bounce, Karaoke Fill, Wave Dance & more.',
+                title: 'Synced Animated Captions',
+                desc: 'Clean word-by-word captions timed to speech, with 10+ bold creator styles and pop animations.',
               },
               {
                 icon: Wand2,
                 color: 'text-purple-300',
-                title: 'Auto-Reframe & Split Reaction',
-                desc: 'Switch between 9:16, 4:5, 1:1 & 16:9. Drag your focal point, enable Blur Fill, or split dual-speaker frames automatically.',
+                title: 'Full-Frame 9:16 Reframe',
+                desc: 'Turns wide 16:9 videos into vertical Reels, 4:5 posts, or square clips with easy focus control.',
               },
               {
                 icon: Sparkles,
                 color: 'text-amber-300',
-                title: 'Auto-Emoji & Live Mic Captions',
-                desc: 'Injects contextual emojis on power words, supports SRT/VTT import, word-by-word editing, and real-time voice transcription.',
+                title: 'Edit & Translate Captions',
+                desc: 'Fix any word easily, add emojis, or translate captions into 12+ languages including Hindi.',
               },
               {
                 icon: Download,
                 color: 'text-emerald-300',
-                title: 'Real Browser Export + Batch Queue',
-                desc: 'Renders playable vertical videos with burned-in animated captions, progress bars, hooks & audio right on your device.',
+                title: 'HD Download, No Watermark',
+                desc: 'Export crisp MP4 reels with audio and burned-in captions — completely watermark free.',
               },
               {
                 icon: Monitor,
                 color: 'text-rose-300',
-                title: 'Android & Windows Installable App',
-                desc: 'Full desktop keyboard studio on Windows and thumb-friendly touch dock on Android — installable directly as a fast PWA.',
+                title: 'Works on Phone & PC',
+                desc: 'Smooth experience on both Android phones and Windows laptops — no heavy downloads required.',
               },
             ].map((feat) => {
               const Icon = feat.icon;
@@ -740,14 +561,25 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
             <span className="font-display font-bold text-white">
               Nex<span className="nx-gradient-text">Cut</span>.io
             </span>
-            <span>· Dynamic Reel Cutter & Caption Studio</span>
+            <span>· Reel Cutter & Caption Studio</span>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center justify-center gap-4">
             <button onClick={onOpenInstall} className="hover:text-white transition">
-              Install for Android & Windows
+              Install App
+            </button>
+            <button
+              onClick={onOpenServer}
+              className="inline-flex items-center gap-1.5 hover:text-white transition"
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  serverConnected ? 'bg-emerald-400' : 'bg-amber-400/80'
+                }`}
+              />
+              Server Settings
             </button>
             <button onClick={() => onOpenDemo(DEMO_PROJECTS[0].id)} className="hover:text-white transition">
-              Launch Studio
+              Try Demo
             </button>
           </div>
         </footer>
