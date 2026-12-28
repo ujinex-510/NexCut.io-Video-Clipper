@@ -78,7 +78,7 @@ export async function analyzeLinkWithServer(
   videoUrl: string,
   clipDuration = 25,
   groqApiKey?: string,
-  timeoutMs = 22_000
+  timeoutMs = 45_000
 ): Promise<AnalyzeLinkResponse> {
   const base = serverUrl.replace(/\/+$/, '');
   const controller = new AbortController();
@@ -95,6 +95,11 @@ export async function analyzeLinkWithServer(
       throw new Error(err?.error || `Server analysis failed (${res.status})`);
     }
     return (await res.json()) as AnalyzeLinkResponse;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Link analysis timed out (server waking up). Please try again in a moment.');
+    }
+    throw err;
   } finally {
     window.clearTimeout(timer);
   }

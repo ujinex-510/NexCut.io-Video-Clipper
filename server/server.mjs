@@ -508,72 +508,174 @@ function extractYouTubeId(rawUrl) {
   return m ? m[1] : null;
 }
 
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => String.fromCharCode(parseInt(n, 16)));
+}
+
 /**
- * Ultra-fast (~0.6s) pure-HTTP YouTube metadata + exact json3 caption extractor.
- * Avoids spawning heavy Python yt-dlp on low-CPU free Render tiers just for analysis!
+ * Parses YouTube timedtext format="3" XML (<p t=".." d=".."> with optional <s> word tags)
+ * OR json3 subtitles into exact word-level synced CaptionWord[]
+ */
+function parseYouTubeCaptionsAny(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('{')) {
+    return parseJson3Subtitles(trimmed);
+  }
+  const words = [];
+  let counter = 0;
+  const pRegex = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
+  let pm;
+  while ((pm = pRegex.exec(trimmed)) !== null) {
+    const attrs = pm[1];
+    const inner = pm[2];
+    const tMatch = attrs.match(/\bt="(\d+)"/);
+    const dMatch = attrs.match(/\bd="(\d+)"/);
+    if (!tMatch) continue;
+    const baseSec = Number(tMatch[1]) / 1000;
+    const durSec = dMatch ? Math.max(0.2, Number(dMatch[1]) / 1000) : 2.5;
+
+    // Auto-generated captions include word-level <s t="offsetMs">word</s> tags
+    const sRegex = /<s\b([^>]*)>([\s\S]*?)<\/s>/gi;
+    const sTags = [];
+    let sm;
+    while ((sm = sRegex.exec(inner)) !== null) {
+      const stMatch = sm[1].match(/\bt="(\d+)"/);
+      const offset = stMatch ? Number(stMatch[1]) / 1000 : 0;
+      const txt = decodeXmlEntities(sm[2].replace(/<[^>]+>/g, '')).trim();
+      if (txt) sTags.push({ offset, txt });
+    }
+
+    if (sTags.length > 0) {
+      sTags.forEach((st, idx) => {
+        const nextOff = sTags[idx + 1]?.offset ?? durSec;
+        const toks = st.txt.split(/\s+/).filter(Boolean);
+        const wStep = Math.max(0.1, (nextOff - st.offset) / Math.max(1, toks.length));
+        toks.forEach((tok, k) => {
+          const clean = tok.toLowerCase().replace(/[^a-z0-9]/g, '');
+          const start = Number((baseSec + st.offset + k * wStep).toFixed(2));
+          const end = Number((start + wStep).toFixed(2));
+          words.push({
+            id: `sub-${counter++}`,
+            text: tok,
+            start,
+            end: Math.max(start + 0.1, end),
+            highlighted: HOOK_WORDS.includes(clean),
+          });
+        });
+      });
+    } else {
+      const plain = decodeXmlEntities(inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')).trim();
+      const toks = plain.split(/\s+/).filter(Boolean);
+      const step = durSec / Math.max(1, toks.length);
+      toks.forEach((tok, idx) => {
+        const clean = tok.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const start = Number((baseSec + idx * step).toFixed(2));
+        const end = Number((baseSec + (idx + 1) * step).toFixed(2));
+        words.push({
+          id: `sub-${counter++}`,
+          text: tok,
+          start,
+          end: Math.max(start + 0.1, end),
+          highlighted: HOOK_WORDS.includes(clean),
+        });
+      });
+    }
+  }
+  for (let i = 0; i < words.length - 1; i++) {
+    if (words[i].end > words[i + 1].start) {
+      words[i].end = Number(Math.max(words[i].start + 0.08, words[i + 1].start).toFixed(2));
+    }
+  }
+  return words;
+}
+
+/**
+ * Ultra-fast (~1.5s) pure-HTTP YouTube metadata + exact word-level caption extractor.
+ * Extracts live INNERTUBE_API_KEY from watch page and calls ANDROID v20 player API!
  */
 async function fetchYouTubeFast(videoId) {
-  const ua = 'com.google.android.youtube/19.29.37 (Linux; U; Android 13) gzip';
+  const webUa =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  const androidUa = 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip';
+
   try {
-    const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': ua },
-      body: JSON.stringify({
-        videoId,
-        context: {
-          client: {
-            clientName: 'ANDROID',
-            clientVersion: '19.29.37',
-            androidSdkVersion: 33,
-            hl: 'en',
-            gl: 'US',
-          },
-        },
-      }),
-      signal: AbortSignal.timeout(10_000),
+    const pageRes = await fetch(`https://www.youtube.com/watch?v=${videoId}&hl=en`, {
+      headers: { 'User-Agent': webUa, 'Accept-Language': 'en-US,en;q=0.9' },
+      signal: AbortSignal.timeout(8_000),
     });
-    if (res.ok) {
-      const data = await res.json();
-      const vd = data?.videoDetails;
-      if (vd?.title && vd?.lengthSeconds) {
-        let words = [];
-        let captionSource = 'none';
-        const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-        const preferred =
-          tracks.find((t) => /^en/i.test(t.languageCode) && !t.kind) ||
-          tracks.find((t) => /^en/i.test(t.languageCode)) ||
-          tracks.find((t) => /^hi/i.test(t.languageCode)) ||
-          tracks[0];
-        if (preferred?.baseUrl) {
-          const capUrl = preferred.baseUrl.includes('fmt=')
-            ? preferred.baseUrl
-            : `${preferred.baseUrl}&fmt=json3`;
-          const capRes = await fetch(capUrl, {
-            headers: { 'User-Agent': ua },
+    if (pageRes.ok) {
+      const html = await pageRes.text();
+      const keyMatch = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
+      if (keyMatch?.[1]) {
+        const res = await fetch(
+          `https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(keyMatch[1])}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'User-Agent': androidUa },
+            body: JSON.stringify({
+              videoId,
+              context: {
+                client: {
+                  clientName: 'ANDROID',
+                  clientVersion: '20.10.38',
+                  hl: 'en',
+                  gl: 'US',
+                },
+              },
+            }),
             signal: AbortSignal.timeout(8_000),
-          });
-          if (capRes.ok) {
-            const raw = await capRes.text();
-            words = parseJson3Subtitles(raw);
-            if (words.length > 0) captionSource = 'youtube-subs';
+          }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const vd = data?.videoDetails;
+          if (vd?.title && vd?.lengthSeconds) {
+            let words = [];
+            let captionSource = 'none';
+            const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+            const preferred =
+              tracks.find((t) => /^en/i.test(t.languageCode) && !t.kind) ||
+              tracks.find((t) => /^en/i.test(t.languageCode)) ||
+              tracks.find((t) => /^hi/i.test(t.languageCode)) ||
+              tracks[0];
+            if (preferred?.baseUrl) {
+              const capRes = await fetch(preferred.baseUrl, {
+                headers: { 'User-Agent': androidUa },
+                signal: AbortSignal.timeout(6_000),
+              });
+              if (capRes.ok) {
+                const raw = await capRes.text();
+                words = parseYouTubeCaptionsAny(raw);
+                if (words.length > 0) captionSource = 'youtube-subs';
+              }
+            }
+            const thumbs = vd.thumbnail?.thumbnails || [];
+            return {
+              title: vd.title,
+              author: vd.author || '',
+              duration: Number(vd.lengthSeconds) || 60,
+              thumbnailUrl:
+                thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+              width: 1920,
+              height: 1080,
+              words,
+              captionSource,
+              fastPath: true,
+            };
           }
         }
-        const thumbs = vd.thumbnail?.thumbnails || [];
-        return {
-          title: vd.title,
-          author: vd.author || '',
-          duration: Number(vd.lengthSeconds) || 60,
-          thumbnailUrl: thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-          width: 1920,
-          height: 1080,
-          words,
-          captionSource,
-          fastPath: true,
-        };
       }
     }
   } catch {
-    // Fall through to oEmbed / yt-dlp fallback
+    // Fall through to oEmbed fallback
   }
 
   // Lightweight fallback: public oEmbed metadata (guaranteed fast!)

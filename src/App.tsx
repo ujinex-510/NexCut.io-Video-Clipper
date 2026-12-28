@@ -307,7 +307,7 @@ export function App() {
             parsed.normalizedUrl,
             25,
             groqKey || undefined,
-            22_000
+            45_000
           );
           const firstClip = analyzed.clips[0];
           const waveform = generateSyntheticWaveform(analyzed.title.length * 17, 160);
