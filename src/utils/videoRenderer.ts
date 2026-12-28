@@ -71,11 +71,23 @@ export function renderReelFrame({
 
     if (canDrawVideo && videoEl) {
       drawVideoWithCrop(ctx, videoEl, width, height, visual, grade);
-    } else {
+    } else if (source.kind === 'demo') {
       ctx.save();
       if (grade !== 'none') ctx.filter = grade;
       renderDemoSceneFrame(ctx, width, height, currentTime, source.demoVariant ?? 'podcast', isPlaying);
       ctx.restore();
+    } else {
+      // NEVER draw a fake cartoon silhouette over a real video or real link!
+      const bgGrad = ctx.createLinearGradient(0, 0, width, height);
+      bgGrad.addColorStop(0, '#090914');
+      bgGrad.addColorStop(1, '#120a24');
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = 'rgba(255,255,255,0.78)';
+      ctx.font = `700 ${Math.max(16, Math.round(width * 0.036))}px "Plus Jakarta Sans", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Loading real video frames...', width * 0.5, height * 0.46);
     }
 
     // Slight dark bottom scrim so captions always stay ultra-readable

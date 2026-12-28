@@ -389,98 +389,15 @@ export function App() {
     if (!parsed.valid) return;
 
     setIsImporting(true);
+    setProcessStage(0);
     try {
-      // 1) Preferred low-data path: Connected Cloud/Local Link Engine (/analyze + /clip + /render)
-      const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
-      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 4000);
-      if (liveHealth?.ok && !parsed.isDirectMedia) {
-        setServerHealth(liveHealth);
-        setProcessStage(1);
-        setImportStatus('Analyzing link & fetching real synced captions...');
-        let groqKey = '';
-        try {
-          const rawCfg = localStorage.getItem('nexcut-transcriber-cfg-v1');
-          if (rawCfg) {
-            const parsedCfg = JSON.parse(rawCfg);
-            if (parsedCfg.provider === 'groq' && typeof parsedCfg.apiKey === 'string') {
-              groqKey = parsedCfg.apiKey.trim();
-            }
-          }
-        } catch {
-          // ignore
-        }
-
-        try {
-          const analyzed = await analyzeLinkWithServer(
-            liveHealth.url,
-            parsed.normalizedUrl,
-            25,
-            groqKey || undefined,
-            45_000
-          );
-          const firstClip = analyzed.clips[0];
-          const waveform = generateSyntheticWaveform(analyzed.title.length * 17, 160);
-          const clipStreamUrl = firstClip
-            ? buildServerClipStreamUrl(liveHealth.url, parsed.normalizedUrl, firstClip, visual)
-            : undefined;
-
-          const newSource: VideoSource = {
-            id: `srv-${Date.now()}`,
-            kind: 'url',
-            title: analyzed.title,
-            author: analyzed.author,
-            duration: analyzed.duration,
-            width: analyzed.width,
-            height: analyzed.height,
-            objectUrl: clipStreamUrl,
-            remoteUrl: parsed.normalizedUrl,
-            serverPoweredUrl: liveHealth.url,
-            captionSource: analyzed.captionSource,
-            thumbnailUrl: analyzed.thumbnailUrl || parsed.thumbnailUrl,
-            platform: `${parsed.platform} · Cloud`,
-            waveform,
-            hasRealAudio: true,
-            corsRestricted: false,
-          };
-
-          setProcessStage(3);
-          replaceSource(newSource);
-          setClips(analyzed.clips);
-          setActiveClipId(firstClip.id);
-          persistProjectToGallery(newSource, analyzed.clips);
-          setAccount((prev) => deductCredits(prev, analyzed.duration / 60));
-          setView('studio');
-          showToast(
-            analyzed.captionSource === 'youtube-subs'
-              ? `Synced ${analyzed.wordCount} real captions from video!`
-              : analyzed.captionSource === 'groq-whisper'
-              ? `AI Whisper synced ${analyzed.wordCount} spoken words!`
-              : `Cut ${analyzed.clips.length} clips! Ready to transcribe & render.`
-          );
-          return;
-        } catch (srvErr) {
-          // Never leave the user stuck on "Analyzing" — immediately fall back to live embed!
-          const msg = srvErr instanceof Error ? srvErr.message : 'Cloud link engine busy';
-          console.warn('Link Engine /analyze fallback:', msg);
-          setImportStatus('Opening live player fallback...');
-          showToast('Cloud engine rate-limited by YouTube — opening live player!');
-        }
-      }
-
-      // Legacy direct local download fallback
-      if (parsed.kind === 'youtube' || (!parsed.isDirectMedia && parsed.valid)) {
-        const localFile = await tryCompanionDownload(parsed.normalizedUrl);
-        if (localFile) {
-          await handleImportFile(localFile);
-          return;
-        }
-      }
-
+      // 1) YOUTUBE LINKS: ALWAYS open the REAL YouTube video + audible audio IMMEDIATELY (<1s)!
+      //    Never block the user on Render's datacenter IP or show a fake cartoon silhouette!
       if (parsed.kind === 'youtube' && parsed.youtubeId) {
-        setImportStatus('Fetching YouTube video details...');
+        setImportStatus('Loading real YouTube video & audio...');
         const meta = await fetchYouTubeMeta(parsed.normalizedUrl);
         const waveform = generateSyntheticWaveform(parsed.youtubeId.charCodeAt(0) * 19, 160);
-        const estDuration = 95;
+        const estDuration = 60;
         const newSource: VideoSource = {
           id: `yt-${Date.now()}`,
           kind: 'youtube',
@@ -493,18 +410,63 @@ export function App() {
           youtubeId: parsed.youtubeId,
           thumbnailUrl: meta.thumbnailUrl || parsed.thumbnailUrl,
           platform: parsed.platform,
-          demoVariant: 'podcast',
           waveform,
           hasRealAudio: true,
           corsRestricted: true,
         };
-        const sliced = autoSliceClips(estDuration, waveform, 25, newSource.title);
+        const initialClips = autoSliceClips(estDuration, waveform, 25, newSource.title);
+        setProcessStage(3);
         replaceSource(newSource);
-        setClips(sliced);
-        setActiveClipId(sliced[0].id);
+        setClips(initialClips);
+        setActiveClipId(initialClips[0].id);
+        persistProjectToGallery(newSource, initialClips);
         setView('studio');
-        showToast(`Loaded ${parsed.platform} with real video & audio!`);
-      } else if (parsed.isDirectMedia) {
+        showToast('Real YouTube video & audio loaded! Press Play to watch.');
+
+        // Non-blocking background sync: ask Link Engine for REAL word-level captions without hiding the video!
+        const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
+        void checkServerHealth(activeServer, 4000).then(async (live) => {
+          if (!live?.ok) return;
+          setServerHealth(live);
+          try {
+            let groqKey = '';
+            const rawCfg = localStorage.getItem('nexcut-transcriber-cfg-v1');
+            if (rawCfg) {
+              const p = JSON.parse(rawCfg);
+              if (p.provider === 'groq' && typeof p.apiKey === 'string') groqKey = p.apiKey.trim();
+            }
+            const analyzed = await analyzeLinkWithServer(
+              live.url,
+              parsed.normalizedUrl,
+              25,
+              groqKey || undefined,
+              45_000
+            );
+            // Only replace clips/captions if server ACTUALLY returned real words!
+            if (analyzed.wordCount > 0 && analyzed.clips.length > 0) {
+              setSource((prev) =>
+                prev && prev.id === newSource.id
+                  ? {
+                      ...prev,
+                      duration: analyzed.duration || prev.duration,
+                      captionSource: analyzed.captionSource,
+                      serverPoweredUrl: live.url,
+                    }
+                  : prev
+              );
+              setClips(analyzed.clips);
+              setActiveClipId(analyzed.clips[0].id);
+              showToast(`Synced ${analyzed.wordCount} real captions onto your video!`);
+            }
+          } catch {
+            // Silently keep the real playing YouTube video & audio intact
+          }
+        });
+        return;
+      }
+
+      // 2) Direct MP4 / WebM URLs: stream straight into the real HTML5 <video> player
+      if (parsed.isDirectMedia) {
         setImportStatus('Connecting to direct video stream...');
         const meta = await probeVideoMetadata(parsed.normalizedUrl);
         const waveform = generateSyntheticWaveform(parsed.normalizedUrl.length * 13, 160);
@@ -526,37 +488,67 @@ export function App() {
         replaceSource(newSource);
         setClips(sliced);
         setActiveClipId(sliced[0].id);
+        persistProjectToGallery(newSource, sliced);
         setView('studio');
-        showToast('Direct video link loaded into studio!');
-      } else {
-        setImportStatus(`Preparing ${parsed.platform} workspace...`);
-        const waveform = generateSyntheticWaveform(parsed.normalizedUrl.length * 37, 160);
-        const newSource: VideoSource = {
-          id: `ext-${Date.now()}`,
-          kind: 'demo',
-          title: `${parsed.platform} Reel Project`,
-          duration: 60,
-          width: 1920,
-          height: 1080,
-          remoteUrl: parsed.normalizedUrl,
-          platform: parsed.platform,
-          demoVariant: 'tech',
-          waveform,
-          hasRealAudio: false,
-          corsRestricted: true,
-        };
-        const sliced = autoSliceClips(60, waveform, 20, newSource.title);
-        replaceSource(newSource);
-        setClips(sliced);
-        setActiveClipId(sliced[0].id);
-        setView('studio');
-        showToast(`Created ${parsed.platform} reel cuts! Upload the MP4 anytime to swap footage.`);
+        showToast('Direct video link loaded with real video & audio!');
+        return;
       }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not load that video link.');
+
+      // 3) Other links (TikTok / Instagram / Vimeo / etc.) -> try Link Engine first
+      const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
+      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 4000);
+      if (liveHealth?.ok) {
+        setServerHealth(liveHealth);
+        setProcessStage(1);
+        setImportStatus(`Fetching ${parsed.platform} video & captions...`);
+        try {
+          const analyzed = await analyzeLinkWithServer(
+            liveHealth.url,
+            parsed.normalizedUrl,
+            25,
+            undefined,
+            45_000
+          );
+          const firstClip = analyzed.clips[0];
+          const waveform = generateSyntheticWaveform(analyzed.title.length * 17, 160);
+          const clipStreamUrl = firstClip
+            ? buildServerClipStreamUrl(liveHealth.url, parsed.normalizedUrl, firstClip, visual)
+            : undefined;
+          const newSource: VideoSource = {
+            id: `srv-${Date.now()}`,
+            kind: 'url',
+            title: analyzed.title,
+            author: analyzed.author,
+            duration: analyzed.duration,
+            width: analyzed.width,
+            height: analyzed.height,
+            objectUrl: clipStreamUrl,
+            remoteUrl: parsed.normalizedUrl,
+            serverPoweredUrl: liveHealth.url,
+            captionSource: analyzed.captionSource,
+            thumbnailUrl: analyzed.thumbnailUrl,
+            platform: `${parsed.platform} · Cloud`,
+            waveform,
+            hasRealAudio: true,
+          };
+          replaceSource(newSource);
+          setClips(analyzed.clips);
+          setActiveClipId(firstClip.id);
+          persistProjectToGallery(newSource, analyzed.clips);
+          setView('studio');
+          showToast(`Loaded ${analyzed.clips.length} clips from ${parsed.platform}!`);
+          return;
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : `Could not fetch ${parsed.platform} link.`);
+          return;
+        }
+      }
+
+      showToast(`For ${parsed.platform} links, connect Link Engine or drop the MP4 file directly.`);
     } finally {
       setIsImporting(false);
       setImportStatus('');
+      setProcessStage(0);
     }
   };
 

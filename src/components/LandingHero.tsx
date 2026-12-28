@@ -641,7 +641,7 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {DEMO_PROJECTS.map((demo) => (
+            {DEMO_PROJECTS.slice(0, 3).map((demo) => (
               <button
                 key={demo.id}
                 type="button"
