@@ -21,6 +21,30 @@ const PORT = Number(process.env.PORT || 8787);
 const TMP_DIR = path.join(os.tmpdir(), 'nexcut-engine');
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
+// Lightweight .env loader (zero external deps, strictly gitignored local secrets!)
+for (const envCandidate of [
+  path.resolve(process.cwd(), '.env'),
+  path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../.env'),
+]) {
+  try {
+    if (fs.existsSync(envCandidate)) {
+      const lines = fs.readFileSync(envCandidate, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eq = trimmed.indexOf('=');
+        if (eq <= 0) continue;
+        const k = trimmed.slice(0, eq).trim();
+        const v = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+        if (!process.env[k] && v) process.env[k] = v;
+      }
+      break;
+    }
+  } catch {
+    // ignore missing .env
+  }
+}
+
 // Cached startup probe so /health replies in <1ms on low-CPU free tiers
 let cachedHealth = {
   ok: true,
@@ -501,10 +525,11 @@ function escapeAss(text) {
  * Generates an ASS subtitle file with active-word color highlighting & exact word-level sync!
  */
 function buildAssFile({ words, clipStart, clipEnd, w, h, fontSize, positionY, primaryColor, activeColor, uppercase, wordsPerLine, hookText, showHook }) {
-  const scaledFont = Math.max(24, Math.round(((fontSize || 48) / 1080) * h * 0.88));
-  const marginV = Math.max(40, Math.round(((100 - (positionY || 70)) / 100) * h));
+  const scaledFont = Math.max(28, Math.round(((fontSize || 48) / 1080) * h * 0.94));
+  const marginV = Math.max(48, Math.round(((100 - (positionY || 70)) / 100) * h));
   const primAss = hexToAss(primaryColor || '#FFFFFF');
   const actAss = hexToAss(activeColor || '#C6FF00');
+  const fontName = process.platform === 'win32' ? 'Montserrat' : 'DejaVu Sans';
 
   const header = `[Script Info]
 ScriptType: v4.00+
@@ -514,8 +539,8 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,DejaVu Sans,${scaledFont},${primAss},${actAss},&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,4,2,2,48,48,${marginV},1
-Style: Hook,DejaVu Sans,${Math.round(scaledFont * 0.72)},&H00FFFFFF,&H00FFFFFF,&H00932EFF,&H99000000,-1,0,0,0,100,100,1,0,3,10,0,8,48,48,${Math.round(h * 0.13)},1
+Style: Cap,${fontName},${scaledFont},${primAss},${actAss},&H00000000,&H99000000,-1,0,0,0,100,100,1,0,1,5,3,2,46,46,${marginV},1
+Style: Hook,${fontName},${Math.round(scaledFont * 0.68)},&H00FFFFFF,&H00FFFFFF,&H00932EFF,&HBB000000,-1,0,0,0,100,100,1,0,3,12,0,8,48,48,${Math.round(h * 0.12)},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -523,10 +548,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
   const lines = [];
   if (showHook && hookText && String(hookText).trim()) {
-    lines.push(`Dialogue: 1,${secToAss(0)},${secToAss(Math.min(3.5, clipEnd - clipStart))},Hook,,0,0,0,,${escapeAss(hookText).toUpperCase()}`);
+    lines.push(`Dialogue: 1,${secToAss(0)},${secToAss(Math.min(3.5, clipEnd - clipStart))},Hook,,0,0,0,,{\\fad(120,250)}${escapeAss(hookText).toUpperCase()}`);
   }
 
-  const groupSize = Math.max(1, Math.min(6, Number(wordsPerLine) || 3));
+  const groupSize = Math.max(1, Math.min(5, Number(wordsPerLine) || 3));
   const safeWords = (Array.isArray(words) ? words : []).filter((wd) => wd.end > clipStart && wd.start < clipEnd);
 
   for (let i = 0; i < safeWords.length; i += groupSize) {
@@ -539,7 +564,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const phrase = chunk
         .map((item, idx) => {
           const txt = escapeAss(uppercase ? item.text.toUpperCase() : item.text);
-          return idx === j ? `{\\c${actAss}\\fscx110\\fscy110}${txt}{\\c${primAss}\\fscx100\\fscy100}` : txt;
+          // OpusClip-style spring pop bounce + bright active-word highlight
+          return idx === j
+            ? `{\\c${actAss}\\fscx100\\fscy100\\t(0,70,\\fscx122\\fscy122)\\t(70,150,\\fscx110\\fscy110)}${txt}{\\rCap}`
+            : txt;
         })
         .join(' ');
       lines.push(`Dialogue: 0,${secToAss(st)},${secToAss(en)},Cap,,0,0,0,,${phrase}`);
