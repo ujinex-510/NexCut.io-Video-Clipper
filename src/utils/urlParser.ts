@@ -38,7 +38,6 @@ export function parseVideoUrl(raw: string): ParsedVideoUrl {
       platform: withProtocol.includes('/shorts/') ? 'YouTube Shorts' : 'YouTube',
       normalizedUrl: parsed.href,
       youtubeId: id,
-      thumbnailUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
       isDirectMedia: false,
     };
   }
@@ -66,25 +65,11 @@ export function parseVideoUrl(raw: string): ParsedVideoUrl {
   };
 }
 
-export async function fetchYouTubeMeta(url: string): Promise<{
+// Frontend never calls youtube.com directly — metadata is fetched only by the yt-dlp/FFmpeg backend server.
+export async function fetchYouTubeMeta(_url: string): Promise<{
   title?: string;
   author?: string;
   thumbnailUrl?: string;
 }> {
-  try {
-    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 4500);
-    const res = await fetch(oembedUrl, { signal: controller.signal });
-    window.clearTimeout(timer);
-    if (!res.ok) return {};
-    const data = await res.json();
-    return {
-      title: typeof data.title === 'string' ? data.title : undefined,
-      author: typeof data.author_name === 'string' ? data.author_name : undefined,
-      thumbnailUrl: typeof data.thumbnail_url === 'string' ? data.thumbnail_url : undefined,
-    };
-  } catch {
-    return {};
-  }
+  return {};
 }

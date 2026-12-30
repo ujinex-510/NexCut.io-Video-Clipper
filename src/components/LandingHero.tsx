@@ -314,11 +314,12 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="video/*,audio/*"
+                accept="video/mp4"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (f) onImportFile(f);
+                  e.currentTarget.value = '';
                 }}
               />
               <button

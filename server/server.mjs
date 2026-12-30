@@ -22,9 +22,10 @@ import path from 'node:path';
 
 const PORT = Number(process.env.PORT || 8787);
 const TMP_DIR = path.join(os.tmpdir(), 'nexcut-engine');
-const PROCESSED_DIR = path.join(TMP_DIR, 'processed');
+const DOWNLOADS_DIR = path.resolve(process.cwd(), 'downloads');
+const PROCESSED_DIR = DOWNLOADS_DIR;
 fs.mkdirSync(TMP_DIR, { recursive: true });
-fs.mkdirSync(PROCESSED_DIR, { recursive: true });
+fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
 
 const PROCESSED_TTL_MS = 2 * 60 * 60 * 1000; // keep finished clips 2h so replay & mobile downloads never 404
 function cleanupOldProcessedFiles() {
@@ -810,6 +811,7 @@ const server = http.createServer(async (req, res) => {
         serverWhisper: Boolean(process.env.GROQ_API_KEY),
         aiCurator: Boolean(process.env.GROQ_API_KEY),
         proxyEnabled: Boolean(process.env.YTDLP_PROXY),
+        downloadsDir: DOWNLOADS_DIR,
         activeJobs: jobsMap.size,
       });
       return;
@@ -1215,6 +1217,23 @@ async function fetchYouTubeFast(videoId) {
         wordCount: words.length,
         clips,
       });
+      return;
+    }
+
+    // Direct static serving from /downloads/<filename> (supports Range scrubbing for HTML5 <video>)
+    if (reqUrl.pathname.startsWith('/downloads/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const filename = decodeURIComponent(reqUrl.pathname.slice('/downloads/'.length)).trim();
+      if (!isSafeMp4Filename(filename)) {
+        sendJson(res, 400, { error: 'Invalid filename.' });
+        return;
+      }
+      const filePath = path.join(DOWNLOADS_DIR, filename);
+      if (!fs.existsSync(filePath)) {
+        sendJson(res, 404, { error: 'File not found in /downloads.' });
+        return;
+      }
+      const asAttachment = reqUrl.searchParams.get('download') === '1';
+      serveMp4WithRanges(req, res, filePath, asAttachment, 'clip.mp4');
       return;
     }
 

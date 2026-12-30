@@ -56,15 +56,18 @@ interface ExportResult {
 }
 
 function pickSupportedMime(): { mime: string; ext: string } {
-  // WebM VP9/VP8 + Opus is the most reliable cross-platform MediaRecorder pipeline
-  // for canvas.captureStream() + AudioContext tracks on Windows & Android Chrome/Edge.
+  // Prefer native MP4 (H.264/AAC) so offline browser exports produce real downloadable .mp4 files
+  // directly compatible with Android/iOS galleries and desktop players; fall back to WebM only if unsupported.
   const candidates = [
+    { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
+    { mime: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
+    { mime: 'video/mp4;codecs=avc1', ext: 'mp4' },
+    { mime: 'video/mp4', ext: 'mp4' },
     { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
     { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
     { mime: 'video/webm;codecs=vp9', ext: 'webm' },
     { mime: 'video/webm;codecs=vp8', ext: 'webm' },
     { mime: 'video/webm', ext: 'webm' },
-    { mime: 'video/mp4', ext: 'mp4' },
   ];
   for (const c of candidates) {
     try {
