@@ -95,7 +95,7 @@ export const ServerModal: React.FC<ServerModalProps> = ({ open, onClose, onHealt
               type="text"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://nexcut-link-engine.onrender.com"
+              placeholder="https://your-ec2-ip.sslip.io"
               className="flex-1 rounded-xl border border-white/15 bg-black/50 px-3 py-2.5 text-xs font-mono text-white outline-none focus:border-cyan-400"
             />
             <button
@@ -133,9 +133,9 @@ export const ServerModal: React.FC<ServerModalProps> = ({ open, onClose, onHealt
                 </>
               ) : (
                 <>
-                  <div className="font-bold text-amber-200">No Link Engine reachable at this URL yet.</div>
+                  <div className="font-bold text-amber-200">No backend server reachable at this URL yet.</div>
                   <div className="text-[11px] text-amber-100/80">
-                    Deploy the free Docker server from your repo in 2 minutes (steps below) — then paste that URL above!
+                    Launch an AWS EC2 Ubuntu instance (open ports 80 &amp; 443), run the setup command below, and paste your live <code className="font-mono">https://...sslip.io</code> URL above.
                   </div>
                 </>
               )}
@@ -143,24 +143,24 @@ export const ServerModal: React.FC<ServerModalProps> = ({ open, onClose, onHealt
           </div>
         )}
 
-        {/* Free Cloud Setup Guide */}
+        {/* AWS EC2 Auto-HTTPS Setup Guide */}
         <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-4 space-y-3 text-xs">
           <div className="font-bold text-white inline-flex items-center gap-1.5">
-            <Sparkles className="h-4 w-4 text-pink-400" /> Free 2-Minute Cloud Setup (Render)
+            <Sparkles className="h-4 w-4 text-amber-400" /> AWS EC2 Setup (Auto-HTTPS · 24/7)
           </div>
           <ol className="list-decimal list-inside space-y-1.5 text-white/75 leading-relaxed">
-            <li>Go to <strong className="text-cyan-300">render.com</strong> &amp; sign in with GitHub</li>
-            <li>Click <strong className="text-white">New → Blueprint</strong> and pick <code className="font-mono text-pink-200">NexCut.io-Video-Clipper</code></li>
-            <li>Render reads <code className="font-mono text-cyan-200">render.yaml</code> automatically (free tier!)</li>
-            <li>Copy your live <code className="font-mono text-emerald-200">https://...onrender.com</code> URL &amp; paste it above</li>
+            <li>Launch an <strong className="text-white">Ubuntu 24.04 EC2</strong> instance (<code className="font-mono text-cyan-200">t3.small</code> or <code className="font-mono text-cyan-200">t2.micro</code>)</li>
+            <li>In Security Group inbound rules, open ports <strong className="text-white">22, 80, and 443</strong></li>
+            <li>SSH into your EC2 server and run the installer script below</li>
+            <li>Paste the printed <code className="font-mono text-emerald-200">https://&lt;IP&gt;.sslip.io</code> URL above &amp; hit <strong className="text-white">Connect</strong></li>
           </ol>
 
-          <div className="pt-2 border-t border-white/10">
-            <div className="text-[10px] font-mono uppercase tracking-wider text-white/45 mb-1.5 inline-flex items-center gap-1">
-              <Terminal className="h-3 w-3" /> Or Run Locally on PC (needs yt-dlp &amp; ffmpeg)
+          <div className="pt-2 border-t border-white/10 space-y-2">
+            <div className="text-[10px] font-mono uppercase tracking-wider text-white/45 inline-flex items-center gap-1">
+              <Terminal className="h-3 w-3" /> Run on your AWS EC2 server
             </div>
-            <code className="block rounded-xl bg-black/60 border border-white/10 px-3 py-2 font-mono text-[11px] text-cyan-200">
-              npm run server
+            <code className="block rounded-xl bg-black/60 border border-white/10 px-3 py-2 font-mono text-[10px] text-cyan-200 break-all">
+              curl -fsSL https://raw.githubusercontent.com/ujinex-510/NexCut.io-Video-Clipper/main/deploy/aws/setup-ec2.sh | bash
             </code>
           </div>
         </div>

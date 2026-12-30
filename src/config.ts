@@ -10,7 +10,7 @@ export const APP_CONFIG = {
   defaultWatermarkText: '',
   proPaywallEnabled: false,
   razorpayEnabled: false, // Turn on once Razorpay keys are configured
-  companionServerUrl: 'https://grand-usr-covering-burner.trycloudflare.com',
+  companionServerUrl: import.meta.env.VITE_BACKEND_URL || '',
   supabaseUrl: import.meta.env.VITE_SUPABASE_URL || '',
   supabaseAnonKey: import.meta.env.VITE_SUPABASE_ANON_KEY || '',
 } as const;

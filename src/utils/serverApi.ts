@@ -8,10 +8,13 @@ export function getSavedServerUrl(): string {
     const saved = localStorage.getItem(SERVER_URL_KEY);
     if (saved && saved.trim()) {
       const clean = saved.trim().replace(/\/+$/, '');
-      // Auto-upgrade legacy localhost default on HTTPS deployments to the live cloud engine
+      // Auto-upgrade legacy dead defaults to the configured backend URL
       const isRemotePage =
         typeof window !== 'undefined' && window.location.protocol === 'https:';
-      if (isRemotePage && clean.startsWith('http://localhost')) {
+      if (
+        (isRemotePage && clean.startsWith('http://localhost')) ||
+        clean === 'https://grand-usr-covering-burner.trycloudflare.com'
+      ) {
         return APP_CONFIG.companionServerUrl.replace(/\/+$/, '');
       }
       return clean;

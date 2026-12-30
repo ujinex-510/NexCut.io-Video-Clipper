@@ -1,0 +1,37 @@
+services:
+  nexcut-engine:
+    build:
+      context: ../../server
+      dockerfile: Dockerfile
+    container_name: nexcut-engine
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PORT=8787
+    volumes:
+      - nexcut-tmp:/tmp/nexcut-engine
+    expose:
+      - "8787"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: nexcut-caddy
+    restart: unless-stopped
+    depends_on:
+      - nexcut-engine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - NEXCUT_HOST=${NEXCUT_HOST}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  nexcut-tmp:
+  caddy-data:
+  caddy-config:

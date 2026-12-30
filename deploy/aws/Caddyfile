@@ -1,0 +1,15 @@
+{$NEXCUT_HOST} {
+  encode zstd gzip
+
+  request_body {
+    max_size 500MB
+  }
+
+  reverse_proxy nexcut-engine:8787 {
+    transport http {
+      read_timeout 300s
+      write_timeout 300s
+      dial_timeout 30s
+    }
+  }
+}
