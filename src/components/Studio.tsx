@@ -6,7 +6,6 @@ import {
   CheckSquare,
   Copy,
   Download,
-  Eye,
   Film,
   Flame,
   Hash,
@@ -78,6 +77,7 @@ interface StudioProps {
   onRenderClipNow?: (clipId: string) => void;
   onOpenInstall: () => void;
   onOpenServer?: () => void;
+  onSwapLocalFile?: (file: File) => void;
   onDurationDetected?: (duration: number) => void;
   platform: PlatformInfo;
   toast: (msg: string) => void;
@@ -105,6 +105,7 @@ export const Studio: React.FC<StudioProps> = ({
   onRenderClipNow,
   onOpenInstall,
   onOpenServer,
+  onSwapLocalFile,
   onDurationDetected,
   platform,
   toast,
@@ -125,23 +126,12 @@ export const Studio: React.FC<StudioProps> = ({
   const [bulkTextMode, setBulkTextMode] = useState(false);
   const [bulkDraft, setBulkDraft] = useState('');
   const [isMicListening, setIsMicListening] = useState(false);
-  const [youtubeMode, setYoutubeMode] = useState<'canvas' | 'embed'>(
-    source.kind === 'youtube' && source.youtubeId ? 'embed' : 'canvas'
-  );
   const [ytFallbackNoCors, setYtFallbackNoCors] = useState(false);
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const swapFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const sendYouTubeCmd = (func: string, args: unknown[] = []) => {
-    const win = iframeRef.current?.contentWindow;
-    if (!win) return;
-    win.postMessage(JSON.stringify({ event: 'command', func, args }), '*');
-  };
-
-  // Keep YouTube embed synced when source changes
   useEffect(() => {
-    setYoutubeMode(source.kind === 'youtube' && source.youtubeId ? 'embed' : 'canvas');
     setYtFallbackNoCors(false);
-  }, [source.id, source.kind, source.youtubeId]);
+  }, [source.id]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [draggingFocal, setDraggingFocal] = useState(false);
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -173,47 +163,14 @@ export const Studio: React.FC<StudioProps> = ({
     setBulkDraft(activeClip.words.map((w) => w.text).join(' '));
   }, [activeClip.id, activeClip.start, source.kind, source.serverPoweredUrl]);
 
-  // Keep HTMLVideoElement & YouTube embed audio/speed synced
+  // Keep HTMLVideoElement audio/speed synced
   useEffect(() => {
     if (videoRef.current) {
       videoRef.current.muted = isMuted;
       videoRef.current.volume = volume;
       videoRef.current.playbackRate = playbackRate;
     }
-    if (youtubeMode === 'embed' && source.kind === 'youtube') {
-      sendYouTubeCmd(isMuted ? 'mute' : 'unMute');
-      sendYouTubeCmd('setVolume', [Math.round(volume * 100)]);
-      sendYouTubeCmd('setPlaybackRate', [playbackRate]);
-    }
-  }, [isMuted, volume, playbackRate, youtubeMode, source.kind]);
-
-  // Listen for YouTube IFrame API player state/time updates so captions stay synced with real audio
-  useEffect(() => {
-    if (youtubeMode !== 'embed' || source.kind !== 'youtube') return;
-    const onMsg = (ev: MessageEvent) => {
-      if (typeof ev.origin === 'string' && !ev.origin.includes('youtube')) return;
-      try {
-        const data = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
-        if (data?.event === 'infoDelivery' && data.info) {
-          if (typeof data.info.currentTime === 'number') {
-            setCurrentTime(data.info.currentTime);
-            currentTimeRef.current = data.info.currentTime;
-          }
-          if (typeof data.info.duration === 'number' && data.info.duration > 4) {
-            onDurationDetected?.(data.info.duration);
-          }
-          if (typeof data.info.playerState === 'number') {
-            if (data.info.playerState === 1) setIsPlaying(true);
-            else if (data.info.playerState === 2 || data.info.playerState === 0) setIsPlaying(false);
-          }
-        }
-      } catch {
-        // Ignore unrelated postMessage payloads
-      }
-    };
-    window.addEventListener('message', onMsg);
-    return () => window.removeEventListener('message', onMsg);
-  }, [youtubeMode, source.kind]);
+  }, [isMuted, volume, playbackRate]);
 
   // Real-time Canvas Preview Loop (60fps smooth!)
   useEffect(() => {
@@ -229,7 +186,7 @@ export const Studio: React.FC<StudioProps> = ({
       const vid = videoRef.current;
       const useRealVideo = (source.kind === 'file' || source.kind === 'url') && vid && vid.readyState >= 2;
 
-      const isSegmentStream = Boolean(source.serverPoweredUrl);
+      const isSegmentStream = Boolean(source.serverPoweredUrl || source.processedFilename);
 
       if (isPlaying) {
         if (useRealVideo && vid) {
@@ -275,7 +232,7 @@ export const Studio: React.FC<StudioProps> = ({
             visual,
             isPlaying,
             isExport: false,
-            transparentBg: youtubeMode === 'embed' && Boolean(source.youtubeId),
+            transparentBg: (source.kind === 'file' || source.kind === 'url') && Boolean(source.objectUrl),
           });
         }
       }
@@ -285,7 +242,7 @@ export const Studio: React.FC<StudioProps> = ({
 
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [isPlaying, playbackRate, source, activeClip, captions, visual, youtubeMode]);
+  }, [isPlaying, playbackRate, source, activeClip, captions, visual]);
 
   // Windows / Desktop Keyboard Shortcuts
   useEffect(() => {
@@ -319,20 +276,8 @@ export const Studio: React.FC<StudioProps> = ({
   const togglePlay = () => {
     const next = !isPlaying;
     setIsPlaying(next);
-    if (youtubeMode === 'embed' && source.kind === 'youtube') {
-      if (next) {
-        sendYouTubeCmd('unMute');
-        sendYouTubeCmd('setVolume', [Math.round(volume * 100)]);
-        sendYouTubeCmd('playVideo');
-        if (isMuted) {
-          setIsMuted(false);
-        }
-      } else {
-        sendYouTubeCmd('pauseVideo');
-      }
-    }
     const vid = videoRef.current;
-    const isSegmentStream = Boolean(source.serverPoweredUrl);
+    const isSegmentStream = Boolean(source.serverPoweredUrl || source.processedFilename);
     if (vid && (source.kind === 'file' || source.kind === 'url')) {
       if (next) {
         vid.muted = isMuted;
@@ -359,12 +304,10 @@ export const Studio: React.FC<StudioProps> = ({
     setCurrentTime(clamped);
     currentTimeRef.current = clamped;
     if (videoRef.current && (source.kind === 'file' || source.kind === 'url')) {
-      videoRef.current.currentTime = source.serverPoweredUrl
-        ? Math.max(0, clamped - activeClip.start)
-        : clamped;
-    }
-    if (youtubeMode === 'embed' && source.kind === 'youtube') {
-      sendYouTubeCmd('seekTo', [clamped, true]);
+      videoRef.current.currentTime =
+        source.serverPoweredUrl || source.processedFilename
+          ? Math.max(0, clamped - activeClip.start)
+          : clamped;
     }
   };
 
@@ -1234,16 +1177,30 @@ export const Studio: React.FC<StudioProps> = ({
           ))}
         </div>
 
-        {/* YouTube Preview Toggle */}
-        {source.kind === 'youtube' && source.youtubeId && (
-          <button
-            type="button"
-            onClick={() => setYoutubeMode((m) => (m === 'canvas' ? 'embed' : 'canvas'))}
-            className="rounded-xl border border-cyan-400/40 bg-cyan-500/15 px-3 py-1.5 text-[11px] font-bold text-cyan-200 inline-flex items-center gap-1"
-          >
-            <Eye className="h-3.5 w-3.5" />
-            {youtubeMode === 'embed' ? 'Caption Stage' : 'Live YT Player'}
-          </button>
+        {/* Fallback Local MP4 Upload (bypasses cloud IP blocks) */}
+        {onSwapLocalFile && (
+          <>
+            <input
+              ref={swapFileInputRef}
+              type="file"
+              accept="video/mp4"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) onSwapLocalFile(f);
+                e.currentTarget.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => swapFileInputRef.current?.click()}
+              className="rounded-xl border border-cyan-400/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-1.5 text-[11px] font-bold text-cyan-200 inline-flex items-center gap-1 transition"
+              title="Upload a local MP4 to process through FFmpeg"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Upload MP4
+            </button>
+          </>
         )}
 
         {/* Safe Zone Quick Toggle */}
@@ -1274,80 +1231,70 @@ export const Studio: React.FC<StudioProps> = ({
             width: activeAspect.width > activeAspect.height ? '100%' : 'auto',
           }}
         >
-          {youtubeMode === 'embed' && source.youtubeId ? (
+          {(source.kind === 'file' || source.kind === 'url') && source.objectUrl ? (
             <div className="relative h-full w-full bg-black overflow-hidden">
-              {(() => {
-                // Exact math to scale a 16:9 YouTube video to completely FILL 9:16 / 4:5 / 1:1 with ZERO black bars!
-                const srcRatio = 16 / 9;
-                const dstRatio = activeAspect.width / activeAspect.height;
-                const shouldFill = visual.cropMode === 'cover' && dstRatio < srcRatio;
-                const widthPct = shouldFill ? (srcRatio / dstRatio) * 100 * (visual.zoom || 1) : 100 * (visual.zoom || 1);
-                const maxPan = Math.max(0, widthPct - 100);
-                const leftPct = shouldFill ? -maxPan * visual.focalX : (100 - widthPct) * 0.5;
-                return (
-                  <iframe
-                    ref={iframeRef}
-                    key={`${source.youtubeId}-${Math.floor(activeClip.start)}-${Math.floor(activeClip.end)}`}
-                    src={`https://www.youtube.com/embed/${source.youtubeId}?start=${Math.floor(activeClip.start)}&end=${Math.floor(activeClip.end)}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&modestbranding=1&rel=0&playsinline=1&mute=0`}
-                    title={source.title}
-                    onLoad={() => {
-                      const win = iframeRef.current?.contentWindow;
-                      if (win) {
-                        win.postMessage(JSON.stringify({ event: 'listening', id: 1 }), '*');
-                      }
-                      sendYouTubeCmd('setVolume', [Math.round(volume * 100)]);
-                    }}
-                    className="border-0 transition-all duration-200"
-                    style={
-                      shouldFill
-                        ? {
-                            position: 'absolute',
-                            top: 0,
-                            left: `${leftPct}%`,
-                            height: '100%',
-                            width: `${widthPct}%`,
-                            maxWidth: 'none',
-                          }
-                        : {
-                            position: 'absolute',
-                            inset: 0,
-                            width: '100%',
-                            height: '100%',
-                          }
-                    }
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                  />
-                );
-              })()}
-              {/* Live transparent animated captions/hook/progress overlay on top of real YouTube video */}
-              <canvas
-                ref={canvasRef}
-                className="absolute inset-0 h-full w-full pointer-events-none"
+              <video
+                ref={videoRef}
+                key={source.objectUrl}
+                src={source.objectUrl}
+                controls
+                playsInline
+                preload="metadata"
+                crossOrigin={
+                  source.kind === 'url' &&
+                  !source.objectUrl.startsWith('./') &&
+                  !source.processedFilename &&
+                  !ytFallbackNoCors
+                    ? 'anonymous'
+                    : undefined
+                }
+                className={`h-full w-full ${
+                  visual.cropMode === 'contain' || visual.cropMode === 'blur-fill'
+                    ? 'object-contain'
+                    : 'object-cover'
+                }`}
+                style={{
+                  objectPosition: `${Math.round(visual.focalX * 100)}% ${Math.round(visual.focalY * 100)}%`,
+                }}
+                onLoadedMetadata={(e) => {
+                  const vid = e.currentTarget;
+                  if (Number.isFinite(vid.duration) && vid.duration > 2 && !source.processedFilename) {
+                    onDurationDetected?.(vid.duration);
+                  }
+                  if (!source.serverPoweredUrl && !source.processedFilename) {
+                    vid.currentTime = activeClip.start;
+                  }
+                }}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onTimeUpdate={(e) => {
+                  const t =
+                    source.serverPoweredUrl || source.processedFilename
+                      ? activeClip.start + e.currentTarget.currentTime
+                      : e.currentTarget.currentTime;
+                  currentTimeRef.current = t;
+                  setCurrentTime(t);
+                }}
+                onError={() => {
+                  if (source.kind === 'url' && !ytFallbackNoCors) {
+                    setYtFallbackNoCors(true);
+                  }
+                }}
               />
+              {/* Keep caption preview overlay only for raw unprocessed videos (backend exports already burn captions in!) */}
+              {!source.processedFilename && (
+                <canvas
+                  ref={canvasRef}
+                  className="pointer-events-none absolute inset-0 h-full w-full"
+                />
+              )}
             </div>
           ) : (
             <canvas
               ref={canvasRef}
-              onPointerDown={(e) => {
-                if (source.kind === 'file' || source.kind === 'url') {
-                  setDraggingFocal(true);
-                  handleFocalPointer(e);
-                } else {
-                  togglePlay();
-                }
-              }}
-              onPointerMove={(e) => {
-                if (draggingFocal) handleFocalPointer(e);
-              }}
-              onPointerUp={() => setDraggingFocal(false)}
-              onPointerLeave={() => setDraggingFocal(false)}
+              onPointerDown={() => togglePlay()}
               className="h-full w-full object-contain cursor-pointer"
-              title={
-                source.kind === 'file'
-                  ? 'Drag inside video to reframe focal point'
-                  : 'Click to play / pause'
-              }
+              title="Click to play / pause"
             />
           )}
         </div>
@@ -1355,36 +1302,22 @@ export const Studio: React.FC<StudioProps> = ({
 
       {source.kind === 'demo' && (
         <div className="w-full max-w-xl text-center rounded-xl border border-cyan-400/25 bg-cyan-500/10 px-3 py-1.5 text-[11px] text-cyan-100/90">
-          Visual Demo Preview (silent — no voice track). Drop a local video or paste a YouTube link to hear real spoken audio.
+          Visual Demo Preview (silent). Upload an MP4 or paste a link to play real H.264/AAC video with audio.
         </div>
       )}
 
-      {source.kind === 'youtube' && source.youtubeId && youtubeMode === 'embed' && (
-        <div className="w-full max-w-xl flex flex-col sm:flex-row items-center justify-center gap-2 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-100/90">
-          {visual.cropMode === 'cover' && activeAspect.height > activeAspect.width ? (
-            <div className="flex items-center gap-2 w-full">
-              <span className="font-mono text-[10px] text-emerald-200 shrink-0">
-                9:16 FULL FRAME · PAN
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={visual.focalX}
-                onChange={(e) => onUpdateVisual({ ...visual, focalX: Number(e.target.value) })}
-                className="nx-slider flex-1"
-                title="Pan speaker left or right inside the 9:16 frame"
-              />
-              <span className="font-mono text-[10px] text-white/70 shrink-0">
-                {Math.round(visual.focalX * 100)}%
-              </span>
-            </div>
-          ) : (
-            <span>
-              Playing real YouTube video &amp; audio — click <strong className="text-white">Fill</strong> above to crop 16:9 full-frame into 9:16!
-            </span>
-          )}
+      {source.backendDownloadUrl && (
+        <div className="w-full max-w-xl flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2 text-[11px] text-emerald-100">
+          <span className="font-medium">
+            Ad-free MP4 ready (H.264 + AAC audio)
+          </span>
+          <a
+            href={source.backendDownloadUrl}
+            download="clip.mp4"
+            className="rounded-lg bg-emerald-400 hover:bg-emerald-300 text-black font-extrabold px-3 py-1 text-[11px] inline-flex items-center gap-1.5 transition"
+          >
+            <Download className="h-3.5 w-3.5" /> Download MP4
+          </a>
         </div>
       )}
 
@@ -1470,24 +1403,7 @@ export const Studio: React.FC<StudioProps> = ({
           if (f) void handleImportSubtitle(f);
         }}
       />
-      {/* Hidden backing video element for real MP4/WebM frame & audio playback */}
-      {(source.kind === 'file' || source.kind === 'url') && source.objectUrl && (
-        <video
-          ref={videoRef}
-          src={source.objectUrl}
-          playsInline
-          crossOrigin={source.kind === 'url' && !ytFallbackNoCors ? 'anonymous' : undefined}
-          className="hidden"
-          onLoadedMetadata={(e) => {
-            e.currentTarget.currentTime = source.serverPoweredUrl ? 0 : activeClip.start;
-          }}
-          onError={() => {
-            if (source.kind === 'url' && !ytFallbackNoCors) {
-              setYtFallbackNoCors(true);
-            }
-          }}
-        />
-      )}
+      {/* Hidden backing video element removed — single visible <video controls playsInline> inside stage handles audio & seeking */}
 
       {/* Top Studio Header */}
       <header className="shrink-0 z-20 border-b border-white/[0.07] bg-void/70 backdrop-blur-2xl pt-safe">

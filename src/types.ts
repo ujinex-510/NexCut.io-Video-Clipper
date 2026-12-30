@@ -73,6 +73,8 @@ export interface VideoSource {
   sourceFile?: File;
   remoteUrl?: string;
   serverPoweredUrl?: string; // Connected Link Engine URL when source uses server-side cutting & burned-in MP4 export
+  processedFilename?: string; // Completed H.264/AAC MP4 filename stored on backend
+  backendDownloadUrl?: string; // Explicit backend /api/download/:filename link (no blob: URLs!)
   captionSource?: 'youtube-subs' | 'groq-whisper' | 'local-whisper' | 'manual' | 'none';
   youtubeId?: string;
   thumbnailUrl?: string;

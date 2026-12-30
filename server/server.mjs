@@ -3,10 +3,13 @@
  *
  * Endpoints:
  *   GET  /health   -> check if yt-dlp & ffmpeg are installed
- *   POST /analyze  -> fetch metadata + REAL synced captions (YouTube subs or Groq Whisper) + AI viral clip cuts (NO full video download!)
- *   GET  /clip     -> stream ONLY the requested [start, end] clip segment cropped to 9:16 MP4 with audible audio
- *   POST /render   -> burn synced styled ASS captions + hook banner into final tiny MP4 with audible AAC audio via ffmpeg
- *   GET  /download -> download full source MP4 (legacy fallback)
+ *   POST /analyze              -> fetch metadata + REAL synced captions + AI viral clip cuts
+ *   POST /api/process          -> fetch video with yt-dlp, re-encode H.264/AAC MP4 via FFmpeg, persist & return play/download URLs
+ *   POST /api/upload           -> upload raw MP4 file, run same FFmpeg H.264/AAC pipeline, persist & return play/download URLs
+ *   GET  /api/download/:file   -> download finished MP4 with Content-Type: video/mp4 & Content-Disposition: attachment; filename="clip.mp4"
+ *   GET  /api/stream/:file     -> stream finished MP4 inline with HTTP Byte-Range (206) support for mobile <video controls playsinline>
+ *   POST /render               -> burn synced ASS captions + hook into final H.264/AAC MP4 (JSON URLs if ?format=json, or binary download)
+ *   GET  /clip                 -> stream ONLY the requested [start, end] clip segment cropped to 9:16 MP4 with audible audio
  *
  * Run locally:   npm run server
  * Deploy free:   Use server/Dockerfile on Render, Hugging Face Spaces, or Railway
@@ -19,7 +22,111 @@ import path from 'node:path';
 
 const PORT = Number(process.env.PORT || 8787);
 const TMP_DIR = path.join(os.tmpdir(), 'nexcut-engine');
+const PROCESSED_DIR = path.join(TMP_DIR, 'processed');
 fs.mkdirSync(TMP_DIR, { recursive: true });
+fs.mkdirSync(PROCESSED_DIR, { recursive: true });
+
+const PROCESSED_TTL_MS = 2 * 60 * 60 * 1000; // keep finished clips 2h so replay & mobile downloads never 404
+function cleanupOldProcessedFiles() {
+  try {
+    const now = Date.now();
+    for (const f of fs.readdirSync(PROCESSED_DIR)) {
+      const full = path.join(PROCESSED_DIR, f);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && now - st.mtimeMs > PROCESSED_TTL_MS) {
+          fs.unlinkSync(full);
+        }
+      } catch {
+        // ignore individual file errors
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+setInterval(cleanupOldProcessedFiles, 20 * 60 * 1000).unref?.();
+
+function isSafeMp4Filename(name) {
+  return typeof name === 'string' && /^[A-Za-z0-9._-]+\.mp4$/.test(name) && !name.includes('..');
+}
+
+function serveMp4WithRanges(req, res, filePath, downloadAsAttachment = true, downloadName = 'clip.mp4') {
+  const stat = fs.statSync(filePath);
+  const total = stat.size;
+  const safeDlName = String(downloadName || 'clip.mp4').replace(/[^A-Za-z0-9._-]/g, '_');
+  const disposition = downloadAsAttachment
+    ? `attachment; filename="${safeDlName}"`
+    : `inline; filename="${safeDlName}"`;
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && !downloadAsAttachment) {
+    const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+    if (m) {
+      const start = m[1] ? Number(m[1]) : 0;
+      const end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+      if (start >= 0 && end >= start && end < total) {
+        res.writeHead(206, {
+          'Content-Type': 'video/mp4',
+          'Content-Range': `bytes ${start}-${end}/${total}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': end - start + 1,
+          'Content-Disposition': disposition,
+          'Cache-Control': 'public, max-age=3600',
+        });
+        fs.createReadStream(filePath, { start, end }).pipe(res);
+        return;
+      }
+    }
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'video/mp4',
+    'Content-Length': total,
+    'Accept-Ranges': 'bytes',
+    'Content-Disposition': disposition,
+    'Cache-Control': 'public, max-age=3600',
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function saveRawUploadToFile(req, destFile, maxBytes = 500 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const ws = fs.createWriteStream(destFile);
+    let failed = false;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        failed = true;
+        ws.destroy();
+        cleanupFile(destFile);
+        reject(new Error('Uploaded video exceeds 500 MB limit.'));
+        req.destroy();
+        return;
+      }
+      if (!ws.write(chunk)) {
+        req.pause();
+        ws.once('drain', () => req.resume());
+      }
+    });
+    req.on('end', () => {
+      if (failed) return;
+      ws.end(() => resolve(total));
+    });
+    req.on('error', (err) => {
+      failed = true;
+      ws.destroy();
+      cleanupFile(destFile);
+      reject(err);
+    });
+    ws.on('error', (err) => {
+      failed = true;
+      cleanupFile(destFile);
+      reject(err);
+    });
+  });
+}
 
 // Lightweight .env loader (zero external deps, strictly gitignored local secrets!)
 for (const envCandidate of [
@@ -215,7 +322,11 @@ const HOOK_WORDS = [
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Filename, Range');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Content-Disposition, Content-Range, Accept-Ranges, X-Filename, X-Download-Url, X-Play-Url'
+  );
 }
 
 function sendJson(res, status, payload) {
@@ -578,24 +689,103 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 }
 
 async function downloadClipSegment(url, start, end, outRawFile) {
-  const s = Math.max(0, Math.floor(start));
-  const e = Math.max(s + 2, Math.ceil(end));
-  const args = [
-    '-f', 'bv*[height<=1080]+ba/b',
-    '--download-sections', `*${s}-${e}`,
-    '--merge-output-format', 'mp4',
-    '--force-overwrites',
-    '-o', outRawFile,
-    url,
-  ];
-  const dl = await runYtDlp(args, 150_000);
-  if (dl.code === 0 && fs.existsSync(outRawFile)) return true;
-  // Fallback: download best MP4 cleanly (handles older/short videos where range-seek fails)
-  const fallback = await runYtDlp(
-    ['-f', 'bv*[height<=720]+ba/b', '--merge-output-format', 'mp4', '--force-overwrites', '-o', outRawFile, url],
-    180_000
+  const hasTrim = Number.isFinite(start) && Number.isFinite(end) && end > start + 0.5;
+  const s = hasTrim ? Math.max(0, Math.floor(start)) : 0;
+  const e = hasTrim ? Math.max(s + 2, Math.ceil(end)) : 0;
+  const universalFormat = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best';
+
+  if (hasTrim) {
+    const segRes = await runYtDlp(
+      [
+        '-f', universalFormat,
+        '--download-sections', `*${s}-${e}`,
+        '--merge-output-format', 'mp4',
+        '--force-overwrites',
+        '-o', outRawFile,
+        url,
+      ],
+      180_000
+    );
+    if (segRes.code === 0 && fs.existsSync(outRawFile) && fs.statSync(outRawFile).size > 0) {
+      return { ok: true, preTrimmed: true };
+    }
+    cleanupFile(outRawFile);
+  }
+
+  // Universal full-MP4 download (yt-dlp exact format + merge into raw.mp4)
+  const fullRes = await runYtDlp(
+    [
+      '-f', universalFormat,
+      '--merge-output-format', 'mp4',
+      '--force-overwrites',
+      '-o', outRawFile,
+      url,
+    ],
+    240_000
   );
-  return fallback.code === 0 && fs.existsSync(outRawFile);
+  if (fullRes.code === 0 && fs.existsSync(outRawFile) && fs.statSync(outRawFile).size > 0) {
+    return { ok: true, preTrimmed: false };
+  }
+  return { ok: false, preTrimmed: false, error: fullRes.stderr.slice(-300) };
+}
+
+/**
+ * Re-encode any raw input video into a universal mobile-compatible H.264 + AAC .mp4
+ * so Android/iOS galleries and desktop players always show real video + audible audio.
+ */
+async function encodeUniversalMp4({
+  inputFile,
+  outFile,
+  trimStart = null,
+  trimDuration = null,
+  vf = null,
+  crf = '23',
+  preset = 'fast',
+  timeoutMs = 240_000,
+}) {
+  const args = ['-y'];
+  if (trimStart !== null && Number.isFinite(trimStart) && trimStart > 0.05) {
+    args.push('-ss', String(Number(trimStart).toFixed(2)));
+  }
+  args.push('-i', inputFile);
+  if (trimDuration !== null && Number.isFinite(trimDuration) && trimDuration > 0.5) {
+    args.push('-t', String(Number(trimDuration).toFixed(2)));
+  }
+  if (vf) {
+    args.push('-vf', vf);
+  }
+  args.push(
+    '-c:v', 'libx264',
+    '-preset', preset,
+    '-crf', String(crf),
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-ar', '44100',
+    '-ac', '2',
+    '-af', 'aresample=async=1',
+    '-movflags', '+faststart',
+    outFile
+  );
+
+  let ff = await runCmd('ffmpeg', args, timeoutMs);
+  // If input video has NO audio stream at all, retry cleanly without -af so encoding never crashes
+  if (ff.code !== 0 && /matches no streams|Stream specifier|does not contain any stream/i.test(ff.stderr)) {
+    const noAfArgs = args.filter((_, idx) => args[idx] !== '-af' && args[idx - 1] !== '-af');
+    ff = await runCmd('ffmpeg', noAfArgs, timeoutMs);
+  }
+
+  const valid = ff.code === 0 && fs.existsSync(outFile) && fs.statSync(outFile).size > 0;
+  const hasAudio = /Audio:\s*aac|Stream #0:1.*Audio/i.test(ff.stderr);
+  const durMatch = ff.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  const inputDuration = durMatch
+    ? Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])
+    : 0;
+  const duration =
+    trimDuration !== null && Number.isFinite(trimDuration) && trimDuration > 0.5
+      ? Number(trimDuration.toFixed(2))
+      : inputDuration;
+  return { ok: valid, hasAudio, duration, stderr: ff.stderr };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1028,6 +1218,225 @@ async function fetchYouTubeFast(videoId) {
       return;
     }
 
+    // Dedicated Download & Streaming endpoints for completed mobile-compatible MP4 files
+    if (reqUrl.pathname.startsWith('/api/download/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const filename = decodeURIComponent(reqUrl.pathname.slice('/api/download/'.length)).trim();
+      if (!isSafeMp4Filename(filename)) {
+        sendJson(res, 400, { error: 'Invalid filename.' });
+        return;
+      }
+      const filePath = path.join(PROCESSED_DIR, filename);
+      if (!fs.existsSync(filePath)) {
+        sendJson(res, 404, { error: 'Processed clip not found or expired. Please re-render.' });
+        return;
+      }
+      const inline = reqUrl.searchParams.get('inline') === '1';
+      serveMp4WithRanges(req, res, filePath, !inline, 'clip.mp4');
+      return;
+    }
+
+    if (reqUrl.pathname.startsWith('/api/stream/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const filename = decodeURIComponent(reqUrl.pathname.slice('/api/stream/'.length)).trim();
+      if (!isSafeMp4Filename(filename)) {
+        sendJson(res, 400, { error: 'Invalid filename.' });
+        return;
+      }
+      const filePath = path.join(PROCESSED_DIR, filename);
+      if (!fs.existsSync(filePath)) {
+        sendJson(res, 404, { error: 'Processed clip not found or expired.' });
+        return;
+      }
+      serveMp4WithRanges(req, res, filePath, false, 'clip.mp4');
+      return;
+    }
+
+    // Universal URL fetch + FFmpeg H.264/AAC re-encoding endpoint (NO response until FFmpeg completes!)
+    if (reqUrl.pathname === '/api/process' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const targetUrl = String(body.url || '').trim();
+      if (!targetUrl) {
+        sendJson(res, 400, { error: 'Missing video URL.' });
+        return;
+      }
+
+      const hasTrim =
+        body.start !== undefined &&
+        body.end !== undefined &&
+        Number.isFinite(Number(body.start)) &&
+        Number.isFinite(Number(body.end)) &&
+        Number(body.end) > Number(body.start) + 0.5;
+      const start = hasTrim ? Math.max(0, Number(body.start)) : 0;
+      const end = hasTrim ? Number(body.end) : 0;
+      const ratio = body.ratio ? String(body.ratio) : '';
+      const crop = String(body.crop || 'cover');
+      const quality = body.quality === '1080p' ? '1080p' : '720p';
+
+      const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const rawFile = path.join(TMP_DIR, `praw-${stamp}.mp4`);
+      const assFile = path.join(TMP_DIR, `psub-${stamp}.ass`);
+      const outFilename = `final_clip_${stamp}.mp4`;
+      const outFile = path.join(PROCESSED_DIR, outFilename);
+
+      try {
+        const dl = await downloadClipSegment(targetUrl, hasTrim ? start : NaN, hasTrim ? end : NaN, rawFile);
+        if (!dl.ok) {
+          sendJson(res, 500, {
+            error: 'Could not download video from this link. Try uploading the MP4 file directly.',
+            details: dl.error || '',
+          });
+          return;
+        }
+
+        let vf = null;
+        if (ratio && ['9:16', '4:5', '1:1', '16:9'].includes(ratio)) {
+          const { w, h } = ratioDimensions(ratio, quality);
+          vf = buildFilterGraph(w, h, crop);
+
+          let renderWords = Array.isArray(body.words) ? body.words : [];
+          if (body.burnCaptions === true && renderWords.length === 0) {
+            const ytId = extractYouTubeId(targetUrl);
+            if (ytId) {
+              const fast = await fetchYouTubeFast(ytId);
+              if (fast?.words?.length) renderWords = fast.words;
+            }
+            if (renderWords.length === 0 && process.env.GROQ_API_KEY) {
+              const wArr = await transcribeViaGroqAudio(targetUrl, process.env.GROQ_API_KEY, hasTrim ? end : 600);
+              if (wArr.length > 0) renderWords = wArr;
+            }
+          }
+          if (body.burnCaptions === true && renderWords.length > 0) {
+            const assContent = buildAssFile({
+              words: renderWords,
+              clipStart: hasTrim ? start : 0,
+              clipEnd: hasTrim ? end : Math.max(60, renderWords[renderWords.length - 1]?.end || 60),
+              w,
+              h,
+              fontSize: body.fontSize,
+              positionY: body.positionY,
+              primaryColor: body.primaryColor,
+              activeColor: body.activeColor,
+              uppercase: body.uppercase !== false,
+              wordsPerLine: body.wordsPerLine,
+              hookText: body.hookText,
+              showHook: body.showHook !== false,
+            });
+            fs.writeFileSync(assFile, assContent, 'utf8');
+            const escAss = assFile.replace(/\\/g, '/').replace(/:/g, '\\:');
+            vf = `${vf},ass='${escAss}'`;
+          }
+        }
+
+        const enc = await encodeUniversalMp4({
+          inputFile: rawFile,
+          outFile,
+          trimStart: hasTrim && !dl.preTrimmed ? start : null,
+          trimDuration: hasTrim ? Math.max(2, Math.min(300, end - start)) : null,
+          vf,
+          crf: quality === '1080p' ? '22' : '23',
+          preset: 'fast',
+          timeoutMs: 240_000,
+        });
+
+        cleanupFile(rawFile);
+        cleanupFile(assFile);
+
+        if (!enc.ok) {
+          cleanupFile(outFile);
+          sendJson(res, 500, { error: 'FFmpeg encoding failed: ' + enc.stderr.slice(-260) });
+          return;
+        }
+
+        const stat = fs.statSync(outFile);
+        sendJson(res, 200, {
+          ok: true,
+          filename: outFilename,
+          playUrl: `/api/stream/${outFilename}`,
+          downloadUrl: `/api/download/${outFilename}`,
+          size: stat.size,
+          hasAudio: enc.hasAudio,
+          duration: enc.duration || (hasTrim ? end - start : 0),
+        });
+      } catch (err) {
+        cleanupFile(rawFile);
+        cleanupFile(assFile);
+        cleanupFile(outFile);
+        throw err;
+      }
+      return;
+    }
+
+    // Fallback raw local MP4 upload -> runs through the EXACT SAME FFmpeg H.264/AAC pipeline!
+    if (reqUrl.pathname === '/api/upload' && req.method === 'POST') {
+      const startParam = reqUrl.searchParams.get('start');
+      const endParam = reqUrl.searchParams.get('end');
+      const hasTrim =
+        startParam !== null &&
+        endParam !== null &&
+        Number.isFinite(Number(startParam)) &&
+        Number.isFinite(Number(endParam)) &&
+        Number(endParam) > Number(startParam) + 0.5;
+      const start = hasTrim ? Math.max(0, Number(startParam)) : 0;
+      const end = hasTrim ? Number(endParam) : 0;
+      const ratio = reqUrl.searchParams.get('ratio') || '';
+      const crop = reqUrl.searchParams.get('crop') || 'cover';
+      const quality = reqUrl.searchParams.get('quality') === '1080p' ? '1080p' : '720p';
+
+      const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const rawFile = path.join(TMP_DIR, `uraw-${stamp}.mp4`);
+      const outFilename = `final_clip_${stamp}.mp4`;
+      const outFile = path.join(PROCESSED_DIR, outFilename);
+
+      try {
+        const bytes = await saveRawUploadToFile(req, rawFile);
+        if (bytes < 1024) {
+          cleanupFile(rawFile);
+          sendJson(res, 400, { error: 'Uploaded video file is empty or invalid.' });
+          return;
+        }
+
+        let vf = null;
+        if (ratio && ['9:16', '4:5', '1:1', '16:9'].includes(ratio)) {
+          const { w, h } = ratioDimensions(ratio, quality);
+          vf = buildFilterGraph(w, h, crop);
+        }
+
+        const enc = await encodeUniversalMp4({
+          inputFile: rawFile,
+          outFile,
+          trimStart: hasTrim ? start : null,
+          trimDuration: hasTrim ? Math.max(2, Math.min(300, end - start)) : null,
+          vf,
+          crf: quality === '1080p' ? '22' : '23',
+          preset: 'fast',
+          timeoutMs: 240_000,
+        });
+
+        cleanupFile(rawFile);
+
+        if (!enc.ok) {
+          cleanupFile(outFile);
+          sendJson(res, 500, { error: 'FFmpeg failed to re-encode uploaded file: ' + enc.stderr.slice(-260) });
+          return;
+        }
+
+        const stat = fs.statSync(outFile);
+        sendJson(res, 200, {
+          ok: true,
+          filename: outFilename,
+          playUrl: `/api/stream/${outFilename}`,
+          downloadUrl: `/api/download/${outFilename}`,
+          size: stat.size,
+          hasAudio: enc.hasAudio,
+          duration: enc.duration || (hasTrim ? end - start : 0),
+        });
+      } catch (err) {
+        cleanupFile(rawFile);
+        cleanupFile(outFile);
+        throw err;
+      }
+      return;
+    }
+
     // 2) CLIP: stream ONLY the requested vertical MP4 clip segment with audible audio
     if (reqUrl.pathname === '/clip' && req.method === 'GET') {
       const targetUrl = reqUrl.searchParams.get('url') || '';
@@ -1043,11 +1452,12 @@ async function fetchYouTubeFast(videoId) {
 
       const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const rawFile = path.join(TMP_DIR, `raw-${stamp}.mp4`);
-      const outFile = path.join(TMP_DIR, `clip-${stamp}.mp4`);
+      const outFilename = `clip_${stamp}.mp4`;
+      const outFile = path.join(PROCESSED_DIR, outFilename);
 
       try {
-        const ok = await downloadClipSegment(targetUrl, start, end, rawFile);
-        if (!ok) {
+        const dl = await downloadClipSegment(targetUrl, start, end, rawFile);
+        if (!dl.ok) {
           sendJson(res, 500, { error: 'Could not download clip segment from link.' });
           return;
         }
@@ -1056,43 +1466,26 @@ async function fetchYouTubeFast(videoId) {
         const clipLen = Math.max(2, Math.min(180, end - start));
         const vf = buildFilterGraph(w, h, crop);
 
-        const ff = await runCmd(
-          'ffmpeg',
-          [
-            '-y',
-            '-i', rawFile,
-            '-t', String(clipLen),
-            '-vf', vf,
-            '-c:v', 'libx264',
-            '-preset', 'veryfast',
-            '-crf', '25',
-            '-c:a', 'aac',
-            '-b:a', '128k',
-            '-ar', '44100',
-            '-ac', '2',
-            '-movflags', '+faststart',
-            outFile,
-          ],
-          150_000
-        );
+        const enc = await encodeUniversalMp4({
+          inputFile: rawFile,
+          outFile,
+          trimStart: !dl.preTrimmed ? start : null,
+          trimDuration: clipLen,
+          vf,
+          crf: '23',
+          preset: 'fast',
+          timeoutMs: 180_000,
+        });
 
-        if (ff.code !== 0 || !fs.existsSync(outFile)) {
+        cleanupFile(rawFile);
+
+        if (!enc.ok) {
+          cleanupFile(outFile);
           sendJson(res, 500, { error: 'FFmpeg clip encoding failed.' });
           return;
         }
 
-        const stat = fs.statSync(outFile);
-        res.writeHead(200, {
-          'Content-Type': 'video/mp4',
-          'Content-Length': stat.size,
-          'Accept-Ranges': 'bytes',
-        });
-        const stream = fs.createReadStream(outFile);
-        stream.pipe(res);
-        stream.on('close', () => {
-          cleanupFile(rawFile);
-          cleanupFile(outFile);
-        });
+        serveMp4WithRanges(req, res, outFile, false, 'clip.mp4');
       } catch (err) {
         cleanupFile(rawFile);
         cleanupFile(outFile);
@@ -1101,7 +1494,7 @@ async function fetchYouTubeFast(videoId) {
       return;
     }
 
-    // 3) RENDER: final tiny MP4 with BURNED-IN synced ASS captions + full audible AAC audio
+    // 3) RENDER: final H.264/AAC MP4 with BURNED-IN synced ASS captions + audible AAC audio
     if (reqUrl.pathname === '/render' && req.method === 'POST') {
       const body = await readJsonBody(req);
       const targetUrl = String(body.url || '').trim();
@@ -1110,6 +1503,9 @@ async function fetchYouTubeFast(videoId) {
       const ratio = String(body.ratio || '9:16');
       const crop = String(body.crop || 'cover');
       const quality = body.quality === '1080p' ? '1080p' : '720p';
+      const wantsJson =
+        reqUrl.searchParams.get('format') === 'json' ||
+        String(req.headers.accept || '').includes('application/json');
 
       if (!targetUrl) {
         sendJson(res, 400, { error: 'Missing url.' });
@@ -1119,12 +1515,15 @@ async function fetchYouTubeFast(videoId) {
       const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const rawFile = path.join(TMP_DIR, `rraw-${stamp}.mp4`);
       const assFile = path.join(TMP_DIR, `sub-${stamp}.ass`);
-      const outFile = path.join(TMP_DIR, `final-${stamp}.mp4`);
+      const outFilename = `final_clip_${stamp}.mp4`;
+      const outFile = path.join(PROCESSED_DIR, outFilename);
 
       try {
-        const ok = await downloadClipSegment(targetUrl, start, end, rawFile);
-        if (!ok) {
-          sendJson(res, 500, { error: 'Could not download source clip from link.' });
+        const dl = await downloadClipSegment(targetUrl, start, end, rawFile);
+        if (!dl.ok) {
+          sendJson(res, 500, {
+            error: 'Could not download source clip from link. Try uploading the MP4 file directly.',
+          });
           return;
         }
 
@@ -1167,45 +1566,44 @@ async function fetchYouTubeFast(videoId) {
           vf = `${vf},ass='${escAss}'`;
         }
 
-        const ff = await runCmd(
-          'ffmpeg',
-          [
-            '-y',
-            '-i', rawFile,
-            '-t', String(clipLen),
-            '-vf', vf,
-            '-c:v', 'libx264',
-            '-preset', 'veryfast',
-            '-crf', quality === '1080p' ? '22' : '24',
-            '-c:a', 'aac',
-            '-b:a', '128k',
-            '-ar', '44100',
-            '-ac', '2',
-            '-af', 'aresample=async=1',
-            '-movflags', '+faststart',
-            outFile,
-          ],
-          180_000
-        );
+        const enc = await encodeUniversalMp4({
+          inputFile: rawFile,
+          outFile,
+          trimStart: !dl.preTrimmed ? start : null,
+          trimDuration: clipLen,
+          vf,
+          crf: quality === '1080p' ? '22' : '23',
+          preset: 'fast',
+          timeoutMs: 240_000,
+        });
 
-        if (ff.code !== 0 || !fs.existsSync(outFile)) {
-          sendJson(res, 500, { error: 'FFmpeg caption burn-in failed: ' + ff.stderr.slice(-240) });
+        cleanupFile(rawFile);
+        cleanupFile(assFile);
+
+        if (!enc.ok) {
+          cleanupFile(outFile);
+          sendJson(res, 500, { error: 'FFmpeg caption burn-in failed: ' + enc.stderr.slice(-240) });
           return;
         }
 
         const stat = fs.statSync(outFile);
-        res.writeHead(200, {
-          'Content-Type': 'video/mp4',
-          'Content-Length': stat.size,
-          'Content-Disposition': 'attachment; filename="nexcut-reel.mp4"',
-        });
-        const stream = fs.createReadStream(outFile);
-        stream.pipe(res);
-        stream.on('close', () => {
-          cleanupFile(rawFile);
-          cleanupFile(assFile);
-          cleanupFile(outFile);
-        });
+        if (wantsJson) {
+          sendJson(res, 200, {
+            ok: true,
+            filename: outFilename,
+            playUrl: `/api/stream/${outFilename}`,
+            downloadUrl: `/api/download/${outFilename}`,
+            size: stat.size,
+            hasAudio: enc.hasAudio,
+            duration: enc.duration || clipLen,
+          });
+          return;
+        }
+
+        res.setHeader('X-Filename', outFilename);
+        res.setHeader('X-Download-Url', `/api/download/${outFilename}`);
+        res.setHeader('X-Play-Url', `/api/stream/${outFilename}`);
+        serveMp4WithRanges(req, res, outFile, true, 'clip.mp4');
       } catch (err) {
         cleanupFile(rawFile);
         cleanupFile(assFile);

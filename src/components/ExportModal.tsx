@@ -26,6 +26,7 @@ import {
   checkServerHealth,
   getSavedServerUrl,
   renderFinalMp4OnServer,
+  uploadAndProcessFileOnServer,
 } from '../utils/serverApi';
 
 interface ExportModalProps {
@@ -43,8 +44,10 @@ interface ExportModalProps {
 interface ExportResult {
   clipId: string;
   title: string;
-  url: string;
-  blob: Blob;
+  playUrl: string;
+  downloadUrl: string;
+  isBackendUrl: boolean;
+  blob?: Blob;
   filename: string;
   mime: string;
   sizeMB: string;
@@ -150,10 +153,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, autoStart, activeClip.id]);
 
-  // Cleanup generated Blob URLs on unmount
+  // Cleanup any local blob URLs on unmount (never touches backend /api/download URLs)
   useEffect(() => {
     return () => {
-      results.forEach((r) => URL.revokeObjectURL(r.url));
+      results.forEach((r) => {
+        if (!r.isBackendUrl && r.playUrl.startsWith('blob:')) URL.revokeObjectURL(r.playUrl);
+      });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -167,27 +172,27 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       ? allClips.filter((c) => c.selectedForExport)
       : [activeClip];
 
-  const isYouTubeOrBlocked =
-    !source.serverPoweredUrl && (source.kind === 'youtube' || source.corsRestricted);
+  const isYouTubeOrBlocked = Boolean(
+    source.remoteUrl && (source.kind === 'youtube' || source.corsRestricted)
+  );
 
   const renderSingleClip = async (
     clip: ReelClip,
     clipIdx: number,
     totalClips: number
   ): Promise<ExportResult> => {
-    // For ANY external video link (YouTube/Shorts/TikTok/IG/Vimeo), ALWAYS use the live Link Engine /render
-    // (real H.264 9:16 MP4 + audible AAC audio + burned-in synced pop-bounce captions)!
-    // Never fall into the browser canvas fallback for YouTube links (which produces "Loading real video frames...").
+    const targetServer = source.serverPoweredUrl || getSavedServerUrl();
     const isExternalLink = Boolean(
-      source.remoteUrl && (source.kind === 'youtube' || source.serverPoweredUrl || source.corsRestricted)
+      source.remoteUrl && (source.kind === 'youtube' || source.serverPoweredUrl || source.corsRestricted || /^https?:\/\//i.test(source.remoteUrl))
     );
+
+    // 1) External video links -> ALWAYS run yt-dlp + FFmpeg (H.264/AAC) on backend and return /api/download/:filename!
     if (isExternalLink && source.remoteUrl) {
-      const targetServer = source.serverPoweredUrl || getSavedServerUrl();
-      setStatusText(`Connecting to Link Engine for clip ${clipIdx + 1}/${totalClips}…`);
+      setStatusText(`Connecting to backend server for clip ${clipIdx + 1}/${totalClips}…`);
       const health = await checkServerHealth(targetServer, 5000);
       if (!health?.ok) {
         throw new Error(
-          `Link Engine (${targetServer}) is offline. Open "Link Engine" in the header and connect your active server URL to download real video + audio + synced captions.`
+          `Backend server (${targetServer}) is offline. Connect your active server URL or upload a local MP4 file below to run FFmpeg encoding.`
         );
       }
       const startedMs = performance.now();
@@ -198,51 +203,115 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           return;
         }
         const elapsed = Math.floor((performance.now() - startedMs) / 1000);
-        // Smooth progress pulse from 20% -> 92% while yt-dlp + ffmpeg encode on server
-        const frac = Math.min(0.92, 0.2 + (1 - Math.exp(-elapsed / 12)) * 0.72);
+        const frac = Math.min(0.92, 0.2 + (1 - Math.exp(-elapsed / 14)) * 0.72);
         setProgress(Math.round(((clipIdx + frac) / totalClips) * 100));
         setStatusText(
-          elapsed < 5
-            ? `Fetching real clip ${clipIdx + 1}/${totalClips}… (${elapsed}s)`
-            : `Burning synced captions + AAC audio ${clipIdx + 1}/${totalClips}… (${elapsed}s)`
+          elapsed < 6
+            ? `Fetching video & audio with yt-dlp ${clipIdx + 1}/${totalClips}… (${elapsed}s)`
+            : `Re-encoding H.264 + AAC MP4 with FFmpeg ${clipIdx + 1}/${totalClips}… (${elapsed}s)`
         );
       }, 500);
 
-      setStatusText(`Fetching real clip ${clipIdx + 1}/${totalClips}: ${clip.title}…`);
+      setStatusText(`Processing clip ${clipIdx + 1}/${totalClips}: ${clip.title}…`);
       setProgress(Math.round(((clipIdx + 0.2) / totalClips) * 100));
-      let blob: Blob;
+      let rendered;
       try {
-        blob = await renderFinalMp4OnServer(
+        rendered = await renderFinalMp4OnServer(
           health.url,
           source.remoteUrl,
           clip,
-          captions,
-          visual,
+          { ...captions, enabled: options.burnCaptions && captions.enabled },
+          {
+            ...visual,
+            showHookBanner: options.includeHook,
+            showProgressBar: options.includeProgress,
+          },
           options.resolution,
-          150_000,
+          240_000,
           abortCtrl.signal
         );
       } finally {
         window.clearInterval(tick);
       }
-      const url = URL.createObjectURL(blob);
-      const slug =
-        clip.title
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '') || 'nexcut-reel';
       setProgress(Math.round(((clipIdx + 1) / totalClips) * 100));
       return {
         clipId: clip.id,
         title: clip.title,
-        url,
-        blob,
-        filename: `${slug}-${visual.aspectRatio.replace(':', 'x')}-${options.resolution}.mp4`,
+        playUrl: rendered.playUrl,
+        downloadUrl: rendered.downloadUrl,
+        isBackendUrl: true,
+        filename: rendered.filename,
         mime: 'video/mp4',
-        sizeMB: (blob.size / (1024 * 1024)).toFixed(2),
-        durationSec: Math.max(2, clip.end - clip.start),
-        hasAudio: true,
+        sizeMB: (rendered.size / (1024 * 1024)).toFixed(2),
+        durationSec: Math.max(2, rendered.duration || clip.end - clip.start),
+        hasAudio: rendered.hasAudio,
       };
+    }
+
+    // 2) Already-processed backend MP4 demo/file -> return direct download link instantly!
+    if (source.backendDownloadUrl && source.objectUrl && !source.sourceFile) {
+      setProgress(Math.round(((clipIdx + 1) / totalClips) * 100));
+      return {
+        clipId: clip.id,
+        title: clip.title,
+        playUrl: source.objectUrl,
+        downloadUrl: source.backendDownloadUrl,
+        isBackendUrl: true,
+        filename: source.processedFilename || 'clip.mp4',
+        mime: 'video/mp4',
+        sizeMB: 'Ready',
+        durationSec: Math.max(2, clip.end - clip.start),
+        hasAudio: source.hasRealAudio,
+      };
+    }
+
+    // 3) Local uploaded MP4 file -> prefer the EXACT same backend FFmpeg H.264/AAC pipeline when server is online!
+    if (source.sourceFile) {
+      const health = await checkServerHealth(targetServer, 3000);
+      if (health?.ok) {
+        const startedMs = performance.now();
+        const abortCtrl = new AbortController();
+        const tick = window.setInterval(() => {
+          if (cancelRef.current) {
+            abortCtrl.abort();
+            return;
+          }
+          const elapsed = Math.floor((performance.now() - startedMs) / 1000);
+          const frac = Math.min(0.92, 0.18 + (1 - Math.exp(-elapsed / 10)) * 0.74);
+          setProgress(Math.round(((clipIdx + frac) / totalClips) * 100));
+          setStatusText(`Encoding uploaded MP4 with FFmpeg (H.264 + AAC)… (${elapsed}s)`);
+        }, 500);
+        try {
+          const uploaded = await uploadAndProcessFileOnServer(
+            health.url,
+            source.sourceFile,
+            {
+              start: clip.start,
+              end: clip.end,
+              ratio: visual.aspectRatio,
+              crop: visual.cropMode === 'blur-fill' ? 'blur-fill' : 'cover',
+              quality: options.resolution,
+            },
+            240_000,
+            abortCtrl.signal
+          );
+          setProgress(Math.round(((clipIdx + 1) / totalClips) * 100));
+          return {
+            clipId: clip.id,
+            title: clip.title,
+            playUrl: uploaded.playUrl,
+            downloadUrl: uploaded.downloadUrl,
+            isBackendUrl: true,
+            filename: uploaded.filename,
+            mime: 'video/mp4',
+            sizeMB: (uploaded.size / (1024 * 1024)).toFixed(2),
+            durationSec: Math.max(2, uploaded.duration || clip.end - clip.start),
+            hasAudio: uploaded.hasAudio,
+          };
+        } finally {
+          window.clearInterval(tick);
+        }
+      }
     }
 
     const dims = getExportDimensions(visual.aspectRatio, options.resolution);
@@ -466,7 +535,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       return {
         clipId: clip.id,
         title: clip.title,
-        url,
+        playUrl: url,
+        downloadUrl: url,
+        isBackendUrl: false,
         blob,
         filename: `${slug}-${visual.aspectRatio.replace(':', 'x')}-${options.resolution}.${outExt}`,
         mime: blob.type || 'video/webm',
@@ -483,7 +554,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const handleStartExport = async (overrideClips?: ReelClip[]) => {
     const queue = overrideClips && overrideClips.length > 0 ? overrideClips : selectedClips;
     setErrorMsg(null);
-    results.forEach((r) => URL.revokeObjectURL(r.url));
+    results.forEach((r) => {
+      if (!r.isBackendUrl && r.playUrl.startsWith('blob:')) URL.revokeObjectURL(r.playUrl);
+    });
     setResults([]);
     setIsExporting(true);
     setProgress(2);
@@ -514,8 +587,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const handleDownloadResult = (r: ExportResult) => {
     const a = document.createElement('a');
-    a.href = r.url;
-    a.download = r.filename;
+    a.href = r.downloadUrl;
+    a.download = r.isBackendUrl ? 'clip.mp4' : r.filename;
+    if (r.isBackendUrl) a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -523,16 +597,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const handleShareResult = async (r: ExportResult) => {
     try {
-      const file = new File([r.blob], r.filename, { type: r.mime });
-      if (navigator.canShare && navigator.canShare({ files: [file] })) {
-        await navigator.share({
-          files: [file],
-          title: r.title,
-          text: `${r.title} — created with NexCut.io`,
-        });
-      } else {
-        handleDownloadResult(r);
+      if (r.blob) {
+        const file = new File([r.blob], r.filename, { type: r.mime });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({
+            files: [file],
+            title: r.title,
+            text: `${r.title} — created with NexCut.io`,
+          });
+          return;
+        }
       }
+      if (navigator.share) {
+        await navigator.share({
+          title: r.title,
+          url: r.downloadUrl,
+        });
+        return;
+      }
+      handleDownloadResult(r);
     } catch {
       // User cancelled share sheet
     }
@@ -585,17 +668,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </button>
         </div>
 
-        {/* YouTube / CORS note + quick swap local MP4 */}
-        {isYouTubeOrBlocked && (
+        {/* Fallback local MP4 upload -> runs through the exact same FFmpeg pipeline */}
+        {(isYouTubeOrBlocked || errorMsg) && (
           <div className="mt-4 rounded-2xl border border-amber-400/35 bg-amber-500/10 p-4 text-xs text-amber-100 space-y-2.5">
             <div className="flex items-center gap-2 font-bold text-amber-300">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              External Link Footage Notice
+              Upload Local MP4 Fallback
             </div>
             <p className="text-amber-100/80 leading-relaxed">
-              Browsers block grabbing raw pixels from YouTube iframes due to CORS. Clicking{' '}
-              <strong className="text-white">Render</strong> now will export a styled kinetic caption video. For your{' '}
-              <strong className="text-white">exact HD video + audio</strong> baked in, attach the local MP4 below (keeps all your cuts &amp; captions!).
+              If a cloud server IP is blocked by YouTube, upload a local <strong className="text-white">.mp4</strong> file here. It runs through the exact same <strong className="text-white">FFmpeg H.264 + AAC</strong> pipeline so it plays and downloads cleanly on mobile &amp; desktop.
             </p>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -604,7 +685,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <input
                     ref={swapFileRef}
                     type="file"
-                    accept="video/*"
+                    accept="video/mp4"
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
@@ -619,7 +700,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     onClick={() => swapFileRef.current?.click()}
                     className="rounded-xl bg-white text-black font-bold px-3 py-1.5 text-[11px] inline-flex items-center gap-1.5 hover:bg-cyan-100 transition"
                   >
-                    <UploadCloud className="h-3.5 w-3.5" /> Attach Local MP4
+                    <UploadCloud className="h-3.5 w-3.5" /> Upload MP4 File
                   </button>
                 </>
               )}
@@ -790,27 +871,29 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               >
                 <div className="flex flex-col sm:flex-row gap-3 items-center">
                   <video
-                    src={r.url}
+                    src={r.playUrl}
                     controls
                     playsInline
+                    preload="metadata"
                     className="w-full sm:w-28 max-h-48 rounded-xl bg-black border border-white/15 object-contain shrink-0"
                   />
                   <div className="flex-1 min-w-0 w-full space-y-2">
                     <div>
                       <div className="font-bold text-sm text-white truncate">{r.title}</div>
                       <div className="text-[11px] font-mono text-white/60 truncate">
-                        {r.filename} · {r.sizeMB} MB · {formatTimeShort(r.durationSec)}{' '}
+                        {r.filename} · {r.sizeMB} {r.sizeMB === 'Ready' ? '' : 'MB '}· {formatTimeShort(r.durationSec)}{' '}
                         {r.hasAudio ? '· Audio ✓' : '· Video Only'}
                       </div>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadResult(r)}
+                      <a
+                        href={r.downloadUrl}
+                        download={r.isBackendUrl ? 'clip.mp4' : r.filename}
+                        rel="noopener"
                         className="nx-gradient-btn rounded-xl px-4 py-2 text-xs font-extrabold text-white inline-flex items-center gap-1.5"
                       >
-                        <Download className="h-3.5 w-3.5" /> Download
-                      </button>
+                        <Download className="h-3.5 w-3.5" /> Download MP4
+                      </a>
                       <button
                         type="button"
                         onClick={() => void handleShareResult(r)}
@@ -835,7 +918,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               className="nx-gradient-btn flex-1 rounded-2xl py-3.5 px-5 font-extrabold text-sm text-white inline-flex items-center justify-center gap-2"
             >
               <Sparkles className="h-4 w-4" />
-              Render {selectedClips.length === 1 ? 'Clip Now in Browser' : `${selectedClips.length} Clips in Browser`}
+              Render {selectedClips.length === 1 ? 'Clip Now (MP4)' : `${selectedClips.length} Clips (MP4)`}
             </button>
           ) : (
             <button

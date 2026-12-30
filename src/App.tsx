@@ -22,9 +22,10 @@ import { APP_CONFIG, PlanTier } from './config';
 import {
   ServerHealth,
   analyzeLinkWithServer,
-  buildServerClipStreamUrl,
   checkServerHealth,
   getSavedServerUrl,
+  processVideoLinkOnServer,
+  uploadAndProcessFileOnServer,
 } from './utils/serverApi';
 import { transcribeClipWithWhisper } from './utils/transcriber';
 import { curateViralClipsWithAI } from './utils/aiCurator';
@@ -304,18 +305,51 @@ export function App() {
       const { waveform, hasRealAudio } = await extractWaveformFromFile(file, 160);
 
       const cleanTitle = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+      let playUrl = objectUrl;
+      let downloadUrl: string | undefined;
+      let processedFilename: string | undefined;
+      let serverUrlUsed: string | undefined;
+      let finalAudioFlag = hasRealAudio;
+
+      // Run uploaded MP4 through the exact same backend FFmpeg (H.264/AAC) pipeline when server is online
+      const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
+      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 2500);
+      if (liveHealth?.ok) {
+        setServerHealth(liveHealth);
+        setImportStatus('Encoding uploaded MP4 via FFmpeg (H.264 + AAC)...');
+        const processed = await uploadAndProcessFileOnServer(
+          liveHealth.url,
+          file,
+          {
+            ratio: visual.aspectRatio,
+            crop: visual.cropMode === 'blur-fill' ? 'blur-fill' : 'cover',
+            quality: '720p',
+          },
+          240_000
+        );
+        playUrl = processed.playUrl;
+        downloadUrl = processed.downloadUrl;
+        processedFilename = processed.filename;
+        serverUrlUsed = liveHealth.url;
+        finalAudioFlag = processed.hasAudio;
+        URL.revokeObjectURL(objectUrl);
+      }
+
       const newSource: VideoSource = {
         id: `file-${Date.now()}`,
-        kind: 'file',
+        kind: serverUrlUsed ? 'url' : 'file',
         title: cleanTitle || 'Uploaded Video',
         duration: meta.duration,
         width: meta.width,
         height: meta.height,
-        objectUrl,
+        objectUrl: playUrl,
         sourceFile: file,
-        platform: 'Local File',
+        serverPoweredUrl: serverUrlUsed,
+        processedFilename,
+        backendDownloadUrl: downloadUrl,
+        platform: serverUrlUsed ? 'Uploaded MP4 · FFmpeg' : 'Local File',
         waveform,
-        hasRealAudio,
+        hasRealAudio: finalAudioFlag,
       };
 
       setProcessStage(2);
@@ -391,81 +425,7 @@ export function App() {
     setIsImporting(true);
     setProcessStage(0);
     try {
-      // 1) YOUTUBE LINKS: ALWAYS open the REAL YouTube video + audible audio IMMEDIATELY (<1s)!
-      //    Never block the user on Render's datacenter IP or show a fake cartoon silhouette!
-      if (parsed.kind === 'youtube' && parsed.youtubeId) {
-        setImportStatus('Loading real YouTube video & audio...');
-        const meta = await fetchYouTubeMeta(parsed.normalizedUrl);
-        const waveform = generateSyntheticWaveform(parsed.youtubeId.charCodeAt(0) * 19, 160);
-        const estDuration = 60;
-        const newSource: VideoSource = {
-          id: `yt-${Date.now()}`,
-          kind: 'youtube',
-          title: meta.title || `YouTube Video (${parsed.youtubeId})`,
-          author: meta.author,
-          duration: estDuration,
-          width: 1920,
-          height: 1080,
-          remoteUrl: parsed.normalizedUrl,
-          youtubeId: parsed.youtubeId,
-          thumbnailUrl: meta.thumbnailUrl || parsed.thumbnailUrl,
-          platform: parsed.platform,
-          waveform,
-          hasRealAudio: true,
-          corsRestricted: true,
-        };
-        const initialClips = autoSliceClips(estDuration, waveform, 25, newSource.title);
-        setProcessStage(3);
-        replaceSource(newSource);
-        setClips(initialClips);
-        setActiveClipId(initialClips[0].id);
-        persistProjectToGallery(newSource, initialClips);
-        setView('studio');
-        showToast('Real YouTube video & audio loaded! Press Play to watch.');
-
-        // Non-blocking background sync: ask Link Engine for REAL word-level captions without hiding the video!
-        const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
-        void checkServerHealth(activeServer, 4000).then(async (live) => {
-          if (!live?.ok) return;
-          setServerHealth(live);
-          try {
-            let groqKey = '';
-            const rawCfg = localStorage.getItem('nexcut-transcriber-cfg-v1');
-            if (rawCfg) {
-              const p = JSON.parse(rawCfg);
-              if (p.provider === 'groq' && typeof p.apiKey === 'string') groqKey = p.apiKey.trim();
-            }
-            const analyzed = await analyzeLinkWithServer(
-              live.url,
-              parsed.normalizedUrl,
-              25,
-              groqKey || undefined,
-              45_000
-            );
-            // Only replace clips/captions if server ACTUALLY returned real words!
-            if (analyzed.wordCount > 0 && analyzed.clips.length > 0) {
-              setSource((prev) =>
-                prev && prev.id === newSource.id
-                  ? {
-                      ...prev,
-                      duration: analyzed.duration || prev.duration,
-                      captionSource: analyzed.captionSource,
-                      serverPoweredUrl: live.url,
-                    }
-                  : prev
-              );
-              setClips(analyzed.clips);
-              setActiveClipId(analyzed.clips[0].id);
-              showToast(`Synced ${analyzed.wordCount} real captions onto your video!`);
-            }
-          } catch {
-            // Silently keep the real playing YouTube video & audio intact
-          }
-        });
-        return;
-      }
-
-      // 2) Direct MP4 / WebM URLs: stream straight into the real HTML5 <video> player
+      // 1) Direct MP4 / WebM URLs: stream straight into the real HTML5 <video controls playsinline> player
       if (parsed.isDirectMedia) {
         setImportStatus('Connecting to direct video stream...');
         const meta = await probeVideoMetadata(parsed.normalizedUrl);
@@ -490,61 +450,131 @@ export function App() {
         setActiveClipId(sliced[0].id);
         persistProjectToGallery(newSource, sliced);
         setView('studio');
-        showToast('Direct video link loaded with real video & audio!');
+        showToast('Direct MP4 video loaded with real audio!');
         return;
       }
 
-      // 3) Other links (TikTok / Instagram / Vimeo / etc.) -> try Link Engine first
+      // 2) ALL external links (YouTube / Shorts / TikTok / Instagram / Vimeo):
+      //    Process completely on the backend (yt-dlp + FFmpeg H.264/AAC) — ZERO YouTube iframe embeds or ads!
       const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
-      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 4000);
-      if (liveHealth?.ok) {
-        setServerHealth(liveHealth);
-        setProcessStage(1);
-        setImportStatus(`Fetching ${parsed.platform} video & captions...`);
-        try {
-          const analyzed = await analyzeLinkWithServer(
-            liveHealth.url,
-            parsed.normalizedUrl,
-            25,
-            undefined,
-            45_000
-          );
-          const firstClip = analyzed.clips[0];
-          const waveform = generateSyntheticWaveform(analyzed.title.length * 17, 160);
-          const clipStreamUrl = firstClip
-            ? buildServerClipStreamUrl(liveHealth.url, parsed.normalizedUrl, firstClip, visual)
-            : undefined;
-          const newSource: VideoSource = {
-            id: `srv-${Date.now()}`,
-            kind: 'url',
-            title: analyzed.title,
-            author: analyzed.author,
-            duration: analyzed.duration,
-            width: analyzed.width,
-            height: analyzed.height,
-            objectUrl: clipStreamUrl,
-            remoteUrl: parsed.normalizedUrl,
-            serverPoweredUrl: liveHealth.url,
-            captionSource: analyzed.captionSource,
-            thumbnailUrl: analyzed.thumbnailUrl,
-            platform: `${parsed.platform} · Cloud`,
-            waveform,
-            hasRealAudio: true,
-          };
-          replaceSource(newSource);
-          setClips(analyzed.clips);
-          setActiveClipId(firstClip.id);
-          persistProjectToGallery(newSource, analyzed.clips);
-          setView('studio');
-          showToast(`Loaded ${analyzed.clips.length} clips from ${parsed.platform}!`);
-          return;
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : `Could not fetch ${parsed.platform} link.`);
-          return;
-        }
+      setImportStatus('Connecting to backend video processor...');
+      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 4500);
+      if (!liveHealth?.ok) {
+        showToast(
+          'Backend server is offline. Connect Server Settings or upload a local MP4 file directly.'
+        );
+        setServerOpen(true);
+        return;
       }
 
-      showToast(`For ${parsed.platform} links, connect Link Engine or drop the MP4 file directly.`);
+      setServerHealth(liveHealth);
+      setProcessStage(1);
+      setImportStatus(`Analyzing ${parsed.platform} video & captions...`);
+      let groqKey = '';
+      try {
+        const rawCfg = localStorage.getItem('nexcut-transcriber-cfg-v1');
+        if (rawCfg) {
+          const p = JSON.parse(rawCfg);
+          if (p.provider === 'groq' && typeof p.apiKey === 'string') groqKey = p.apiKey.trim();
+        }
+      } catch {
+        // ignore storage error
+      }
+
+      let title = `${parsed.platform} Video`;
+      let author = '';
+      let duration = 25;
+      let width = 720;
+      let height = 1280;
+      let thumbnailUrl = parsed.thumbnailUrl;
+      let captionSource: VideoSource['captionSource'] = 'none';
+      let analyzedClips: ReelClip[] = [];
+
+      try {
+        const analyzed = await analyzeLinkWithServer(
+          liveHealth.url,
+          parsed.normalizedUrl,
+          25,
+          groqKey || undefined,
+          45_000
+        );
+        title = analyzed.title || title;
+        author = analyzed.author || '';
+        duration = analyzed.duration || duration;
+        width = analyzed.width || width;
+        height = analyzed.height || height;
+        thumbnailUrl = analyzed.thumbnailUrl || thumbnailUrl;
+        captionSource = analyzed.captionSource;
+        analyzedClips = analyzed.clips || [];
+      } catch {
+        const ytMeta = parsed.kind === 'youtube' ? await fetchYouTubeMeta(parsed.normalizedUrl) : null;
+        if (ytMeta?.title) title = ytMeta.title;
+        if (ytMeta?.thumbnailUrl) thumbnailUrl = ytMeta.thumbnailUrl;
+      }
+
+      const waveform = generateSyntheticWaveform(title.length * 17, 160);
+      const finalClips =
+        analyzedClips.length > 0 ? analyzedClips : autoSliceClips(duration, waveform, 25, title);
+      const firstClip = finalClips[0];
+
+      setProcessStage(2);
+      setImportStatus('Downloading with yt-dlp & encoding H.264/AAC MP4 via FFmpeg...');
+      const processed = await processVideoLinkOnServer(
+        liveHealth.url,
+        {
+          url: parsed.normalizedUrl,
+          start: firstClip.start,
+          end: firstClip.end,
+          ratio: visual.aspectRatio,
+          crop: visual.cropMode === 'blur-fill' ? 'blur-fill' : 'cover',
+          quality: '720p',
+          burnCaptions: captions.enabled && firstClip.words.length > 0,
+          words: firstClip.words,
+          fontSize: captions.fontSize,
+          positionY: captions.positionY,
+          primaryColor: captions.primaryColor,
+          activeColor: captions.activeColor,
+          uppercase: captions.uppercase,
+          wordsPerLine: captions.wordsPerLine,
+          hookText: firstClip.hookText,
+          showHook: visual.showHookBanner,
+        },
+        240_000
+      );
+
+      setProcessStage(3);
+      const newSource: VideoSource = {
+        id: `srv-${Date.now()}`,
+        kind: 'url',
+        title,
+        author,
+        duration: Math.max(duration, processed.duration || firstClip.end),
+        width,
+        height,
+        objectUrl: processed.playUrl,
+        remoteUrl: parsed.normalizedUrl,
+        serverPoweredUrl: liveHealth.url,
+        processedFilename: processed.filename,
+        backendDownloadUrl: processed.downloadUrl,
+        captionSource,
+        thumbnailUrl,
+        platform: `${parsed.platform} · MP4`,
+        waveform,
+        hasRealAudio: processed.hasAudio,
+        corsRestricted: false,
+      };
+      replaceSource(newSource);
+      setClips(finalClips);
+      setActiveClipId(firstClip.id);
+      persistProjectToGallery(newSource, finalClips);
+      setView('studio');
+      showToast('Ad-free H.264/AAC MP4 ready to play & download!');
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Could not process link. Try uploading the local MP4 file instead.'
+      );
     } finally {
       setIsImporting(false);
       setImportStatus('');
@@ -552,32 +582,79 @@ export function App() {
     }
   };
 
-  // Swap a local MP4 onto an existing YouTube/link project while KEEPING all cuts & captions!
+  // Swap a local MP4 onto an existing project, running through the SAME backend FFmpeg pipeline when online!
   const handleSwapLocalFile = async (file: File) => {
-    const objectUrl = URL.createObjectURL(file);
-    const meta = await probeVideoMetadata(objectUrl);
-    const { waveform, hasRealAudio } = await extractWaveformFromFile(file, 160);
-    setSource((prev) => {
-      if (prev?.kind === 'file' && prev.objectUrl?.startsWith('blob:')) {
-        URL.revokeObjectURL(prev.objectUrl);
+    setIsImporting(true);
+    setProcessStage(1);
+    setImportStatus('Processing uploaded MP4 through FFmpeg...');
+    try {
+      const localUrl = URL.createObjectURL(file);
+      const meta = await probeVideoMetadata(localUrl);
+      const { waveform, hasRealAudio } = await extractWaveformFromFile(file, 160);
+
+      let playUrl = localUrl;
+      let downloadUrl: string | undefined;
+      let processedFilename: string | undefined;
+      let serverUrlUsed: string | undefined;
+      let audioFlag = hasRealAudio;
+
+      const activeServer = serverHealth?.ok ? serverHealth.url : getSavedServerUrl();
+      const liveHealth = serverHealth?.ok ? serverHealth : await checkServerHealth(activeServer, 3000);
+      if (liveHealth?.ok) {
+        setServerHealth(liveHealth);
+        const processed = await uploadAndProcessFileOnServer(
+          liveHealth.url,
+          file,
+          {
+            ratio: visual.aspectRatio,
+            crop: visual.cropMode === 'blur-fill' ? 'blur-fill' : 'cover',
+            quality: '720p',
+          },
+          240_000
+        );
+        URL.revokeObjectURL(localUrl);
+        playUrl = processed.playUrl;
+        downloadUrl = processed.downloadUrl;
+        processedFilename = processed.filename;
+        serverUrlUsed = liveHealth.url;
+        audioFlag = processed.hasAudio;
       }
-      return {
-        id: `file-${Date.now()}`,
-        kind: 'file',
-        title: prev?.title || file.name.replace(/\.[^.]+$/, ''),
-        duration: meta.duration,
-        width: meta.width,
-        height: meta.height,
-        objectUrl,
-        sourceFile: file,
-        platform: 'Local MP4',
-        waveform,
-        hasRealAudio,
-        corsRestricted: false,
-      };
-    });
-    handleDurationDetected(meta.duration);
-    showToast('Local video attached! Click Render for full HD burned-in export.');
+
+      setSource((prev) => {
+        if (prev?.kind === 'file' && prev.objectUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(prev.objectUrl);
+        }
+        return {
+          id: `file-${Date.now()}`,
+          kind: serverUrlUsed ? 'url' : 'file',
+          title: prev?.title || file.name.replace(/\.[^.]+$/, ''),
+          duration: meta.duration,
+          width: meta.width,
+          height: meta.height,
+          objectUrl: playUrl,
+          sourceFile: file,
+          serverPoweredUrl: serverUrlUsed,
+          processedFilename,
+          backendDownloadUrl: downloadUrl,
+          platform: serverUrlUsed ? 'Uploaded MP4 · FFmpeg' : 'Local MP4',
+          waveform,
+          hasRealAudio: audioFlag,
+          corsRestricted: false,
+        };
+      });
+      handleDurationDetected(meta.duration);
+      showToast(
+        downloadUrl
+          ? 'Uploaded MP4 re-encoded (H.264 + AAC) — ready to play & download!'
+          : 'Local MP4 attached! Connect server for FFmpeg re-encoding.'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to process uploaded MP4.');
+    } finally {
+      setIsImporting(false);
+      setImportStatus('');
+      setProcessStage(0);
+    }
   };
 
   const handleRenderClipNow = (clipId: string) => {
@@ -586,17 +663,48 @@ export function App() {
     setExportOpen(true);
   };
 
-  const handleSelectClip = (clipId: string) => {
+  const handleSelectClip = async (clipId: string) => {
     setActiveClipId(clipId);
     const chosen = clips.find((c) => c.id === clipId);
     if (chosen && source?.serverPoweredUrl && source.remoteUrl) {
-      const nextStream = buildServerClipStreamUrl(
-        source.serverPoweredUrl,
-        source.remoteUrl,
-        chosen,
-        visual
-      );
-      setSource((prev) => (prev ? { ...prev, objectUrl: nextStream } : prev));
+      try {
+        showToast(`Encoding clip "${chosen.title}"…`);
+        const processed = await processVideoLinkOnServer(
+          source.serverPoweredUrl,
+          {
+            url: source.remoteUrl,
+            start: chosen.start,
+            end: chosen.end,
+            ratio: visual.aspectRatio,
+            crop: visual.cropMode === 'blur-fill' ? 'blur-fill' : 'cover',
+            quality: '720p',
+            burnCaptions: captions.enabled && chosen.words.length > 0,
+            words: chosen.words,
+            fontSize: captions.fontSize,
+            positionY: captions.positionY,
+            primaryColor: captions.primaryColor,
+            activeColor: captions.activeColor,
+            uppercase: captions.uppercase,
+            wordsPerLine: captions.wordsPerLine,
+            hookText: chosen.hookText,
+            showHook: visual.showHookBanner,
+          },
+          240_000
+        );
+        setSource((prev) =>
+          prev
+            ? {
+                ...prev,
+                objectUrl: processed.playUrl,
+                backendDownloadUrl: processed.downloadUrl,
+                processedFilename: processed.filename,
+                hasRealAudio: processed.hasAudio,
+              }
+            : prev
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not encode selected clip.');
+      }
     }
   };
 
@@ -647,6 +755,7 @@ export function App() {
           onRenderClipNow={handleRenderClipNow}
           onOpenInstall={() => setInstallOpen(true)}
           onOpenServer={() => setServerOpen(true)}
+          onSwapLocalFile={handleSwapLocalFile}
           onDurationDetected={handleDurationDetected}
           platform={platform}
           toast={showToast}

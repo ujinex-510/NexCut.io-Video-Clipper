@@ -122,6 +122,145 @@ export function buildServerClipStreamUrl(
   return `${base}/clip?${qs.toString()}`;
 }
 
+export interface ProcessedClipResponse {
+  ok: boolean;
+  filename: string;
+  playUrl: string;
+  downloadUrl: string;
+  size: number;
+  hasAudio: boolean;
+  duration: number;
+}
+
+function resolveServerUrl(base: string, maybeRelative: string): string {
+  if (/^https?:\/\//i.test(maybeRelative)) return maybeRelative;
+  return `${base.replace(/\/+$/, '')}${maybeRelative.startsWith('/') ? '' : '/'}${maybeRelative}`;
+}
+
+export async function processVideoLinkOnServer(
+  serverUrl: string,
+  payload: {
+    url: string;
+    start?: number;
+    end?: number;
+    ratio?: string;
+    crop?: string;
+    quality?: '720p' | '1080p';
+    burnCaptions?: boolean;
+    words?: ReelClip['words'];
+    fontSize?: number;
+    positionY?: number;
+    primaryColor?: string;
+    activeColor?: string;
+    uppercase?: boolean;
+    wordsPerLine?: number;
+    hookText?: string;
+    showHook?: boolean;
+  },
+  timeoutMs = 240_000,
+  externalSignal?: AbortSignal
+): Promise<ProcessedClipResponse> {
+  const base = serverUrl.replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  try {
+    const res = await fetch(`${base}/api/process`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err?.error || `Server processing failed (${res.status})`);
+    }
+    const data = (await res.json()) as ProcessedClipResponse;
+    return {
+      ...data,
+      playUrl: resolveServerUrl(base, data.playUrl),
+      downloadUrl: resolveServerUrl(base, data.downloadUrl),
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(
+        externalSignal?.aborted
+          ? 'Processing cancelled.'
+          : 'Processing timed out. Try a shorter clip or upload the MP4 file directly.'
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+export async function uploadAndProcessFileOnServer(
+  serverUrl: string,
+  file: File,
+  options: {
+    start?: number;
+    end?: number;
+    ratio?: string;
+    crop?: string;
+    quality?: '720p' | '1080p';
+  } = {},
+  timeoutMs = 240_000,
+  externalSignal?: AbortSignal
+): Promise<ProcessedClipResponse> {
+  const base = serverUrl.replace(/\/+$/, '');
+  const qs = new URLSearchParams();
+  if (Number.isFinite(options.start) && Number.isFinite(options.end) && Number(options.end) > Number(options.start) + 0.5) {
+    qs.set('start', String(options.start));
+    qs.set('end', String(options.end));
+  }
+  if (options.ratio) qs.set('ratio', options.ratio);
+  if (options.crop) qs.set('crop', options.crop);
+  if (options.quality) qs.set('quality', options.quality);
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  try {
+    const endpoint = `${base}/api/upload${qs.toString() ? `?${qs.toString()}` : ''}`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'video/mp4',
+        'X-Filename': encodeURIComponent(file.name || 'upload.mp4'),
+      },
+      body: file,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err?.error || `Upload processing failed (${res.status})`);
+    }
+    const data = (await res.json()) as ProcessedClipResponse;
+    return {
+      ...data,
+      playUrl: resolveServerUrl(base, data.playUrl),
+      downloadUrl: resolveServerUrl(base, data.downloadUrl),
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(
+        externalSignal?.aborted
+          ? 'Upload cancelled.'
+          : 'Upload processing timed out. Try a smaller MP4 clip.'
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 export async function renderFinalMp4OnServer(
   serverUrl: string,
   videoUrl: string,
@@ -129,9 +268,9 @@ export async function renderFinalMp4OnServer(
   captions: CaptionSettings,
   visual: VisualSettings,
   quality: '720p' | '1080p',
-  timeoutMs = 120_000,
+  timeoutMs = 240_000,
   externalSignal?: AbortSignal
-): Promise<Blob> {
+): Promise<ProcessedClipResponse> {
   const base = serverUrl.replace(/\/+$/, '');
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -139,9 +278,12 @@ export async function renderFinalMp4OnServer(
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
   try {
-    const res = await fetch(`${base}/render`, {
+    const res = await fetch(`${base}/render?format=json`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
       signal: controller.signal,
       body: JSON.stringify({
         url: videoUrl,
@@ -166,13 +308,18 @@ export async function renderFinalMp4OnServer(
       const err = await res.json().catch(() => ({}));
       throw new Error(err?.error || `Server render failed (${res.status})`);
     }
-    return await res.blob();
+    const data = (await res.json()) as ProcessedClipResponse;
+    return {
+      ...data,
+      playUrl: resolveServerUrl(base, data.playUrl),
+      downloadUrl: resolveServerUrl(base, data.downloadUrl),
+    };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new Error(
         externalSignal?.aborted
           ? 'Render stopped by user.'
-          : 'Render timed out. Make sure your Home IP Link Engine is connected (Link Live dot).'
+          : 'Render timed out. Make sure your backend server is running and connected.'
       );
     }
     throw err;
